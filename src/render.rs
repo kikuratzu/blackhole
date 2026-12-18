@@ -1,0 +1,887 @@
+//! The GPU side: textures, pipelines and the per-frame passes
+//! (trace → composite → bloom → final).
+
+use crate::assets::{self, MipLevel};
+use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use wgpu::util::DeviceExt;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+pub struct Globals {
+    pub cam_pos: [f32; 4],
+    pub cam_fwd: [f32; 4],
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
+    pub res: [f32; 4],
+    pub gbuf: [f32; 4],
+    pub disk: [f32; 4],
+    pub look: [f32; 4],
+    pub post: [f32; 4],
+    pub misc: [f32; 4],
+    pub extra: [f32; 4],
+    pub steps: [f32; 4],
+    /// Set by the renderer.
+    pub ring: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+pub struct GpuPanel {
+    pub center: [f32; 4],
+    pub normal: [f32; 4],
+    pub d1: [f32; 4],
+    pub d2: [f32; 4],
+    pub vel: [f32; 4],
+    pub tex: [f32; 4],
+    pub style: [f32; 4],
+    pub ax: [f32; 4],
+    pub ay: [f32; 4],
+}
+
+pub const WIN_LAYERS: u32 = 12;
+pub const CARD_LAYERS: u32 = 24;
+const MAX_PANELS: u64 = 32;
+const BLOOM_LEVELS: usize = 6;
+const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const ATTR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+const NEBULA_SIZE: u32 = 512;
+const NOISE_SIZE: u32 = 1024;
+
+struct Sized {
+    w: u32,
+    h: u32,
+    g_emis: wgpu::TextureView,
+    g_attr: wgpu::TextureView,
+    hdr: wgpu::TextureView,
+    bloom: Vec<wgpu::TextureView>,
+    hud: wgpu::Texture,
+    bg_trace: wgpu::BindGroup,
+    bg_comp: wgpu::BindGroup,
+    bg_down: Vec<wgpu::BindGroup>,
+    bg_up: Vec<wgpu::BindGroup>,
+    bg_final: wgpu::BindGroup,
+}
+
+/// GPU timestamps around the whole frame, read back a few frames later.
+struct GpuTimer {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: Vec<wgpu::Buffer>,
+    state: Vec<Arc<AtomicU8>>, // 0 idle, 1 mapping, 2 ready
+    active: Option<usize>,
+    period_ns: f32,
+}
+
+pub struct Renderer {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    encode_srgb: bool,
+    globals_buf: wgpu::Buffer,
+    panel_buf: wgpu::Buffer,
+    noise_view: wgpu::TextureView,
+    lut_view: wgpu::TextureView,
+    nebula_view: wgpu::TextureView,
+    win_tex: wgpu::Texture,
+    win_view: wgpu::TextureView,
+    card_tex: wgpu::Texture,
+    card_view: wgpu::TextureView,
+    samp_clamp: wgpu::Sampler,
+    samp_aniso: wgpu::Sampler,
+    samp_repeat: wgpu::Sampler,
+    bgl_trace: wgpu::BindGroupLayout,
+    bgl_comp: wgpu::BindGroupLayout,
+    bgl_bloom: wgpu::BindGroupLayout,
+    bgl_final: wgpu::BindGroupLayout,
+    p_trace: wgpu::RenderPipeline,
+    p_trace_ring: wgpu::RenderPipeline,
+    p_comp: wgpu::RenderPipeline,
+    p_down0: wgpu::RenderPipeline,
+    p_down: wgpu::RenderPipeline,
+    p_up: wgpu::RenderPipeline,
+    p_final: wgpu::RenderPipeline,
+    sized: Option<Sized>,
+    timer: Option<GpuTimer>,
+    /// Per-pass timestamps for --bench: query set, resolve and readback buffers.
+    profile: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
+    pub profile_ms: Vec<(String, f64)>,
+}
+
+const PROFILE_PASSES: [&str; 5] = ["trace", "composite", "bloom down", "bloom up", "final"];
+
+// ---------------------------------------------------------------- helpers
+
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn tex_entry(binding: u32, dim: wgpu::TextureViewDimension, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: dim,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn texture(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mips: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+fn view(tex: &wgpu::Texture, dim: Option<wgpu::TextureViewDimension>) -> wgpu::TextureView {
+    tex.create_view(&wgpu::TextureViewDescriptor { dimension: dim, ..Default::default() })
+}
+
+/// Uploads one mip level into `layer`, clipped to the texture's level size.
+fn write_level(queue: &wgpu::Queue, tex: &wgpu::Texture, mip: u32, layer: u32, level: &MipLevel, bpp: u32) {
+    let lw = (tex.width() >> mip).max(1);
+    let lh = (tex.height() >> mip).max(1);
+    let (w, h) = (level.width.min(lw), level.height.min(lh));
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: mip,
+            origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &level.data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(level.width * bpp),
+            rows_per_image: Some(level.height),
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+}
+
+fn mip_count(size: u32) -> u32 {
+    32 - size.max(1).leading_zeros()
+}
+
+fn pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+) -> wgpu::RenderPipeline {
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_full"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn target(format: wgpu::TextureFormat) -> Option<wgpu::ColorTargetState> {
+    Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })
+}
+
+fn shader(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
+    let src = format!("{}\n{}", include_str!("shaders/common.wgsl"), body);
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    })
+}
+
+fn res(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource }
+}
+
+fn tv(view: &wgpu::TextureView) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::TextureView(view)
+}
+
+/// Impact parameters of the photon ring band (as in trace.wgsl).
+const RING_B: (f64, f64) = (2.56, 2.84);
+
+/// Trace-resolution rectangle holding the photon ring band, if the ring is
+/// thin enough on screen to need extra rays.
+fn ring_rect(g: &Globals, tw: u32, th: u32) -> Option<(u32, u32, u32, u32)> {
+    use glam::DVec3;
+    let v = |a: [f32; 4]| DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+    let (cam, r0) = (v(g.cam_pos), g.cam_pos[3] as f64);
+    let (fwd, tan_half) = (v(g.cam_fwd), g.cam_fwd[3] as f64);
+    let (right, aspect) = (v(g.cam_right), g.cam_right[3] as f64);
+    let up = v(g.cam_up);
+    // Impact parameter covered by one trace pixel.
+    let pix = g.extra[1] as f64 / g.gbuf[2] as f64;
+    if r0 * pix <= 0.012 || r0 <= RING_B.1 {
+        return None;
+    }
+    let u0 = 1.0 / r0;
+    // Rays with impact parameter b leave at this angle from the hole's direction.
+    let alpha = (u0 / (1.0 / (RING_B.1 * RING_B.1) + u0 * u0 * u0).sqrt()).min(1.0).asin() + 3.0 * pix;
+    let h = -cam / r0;
+    let p = h.any_orthonormal_vector();
+    let q = h.cross(p);
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for k in 0..64 {
+        let t = k as f64 / 64.0 * std::f64::consts::TAU;
+        let d = h * alpha.cos() + (p * t.cos() + q * t.sin()) * alpha.sin();
+        let z = d.dot(fwd);
+        if z < 0.05 {
+            return Some((0, 0, tw, th));
+        }
+        let x = (d.dot(right) / z / (tan_half * aspect) + 1.0) * 0.5 * tw as f64;
+        let y = (1.0 - d.dot(up) / z / tan_half) * 0.5 * th as f64;
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let clampx = |x: f64| (x.max(0.0) as u32).min(tw);
+    let clampy = |y: f64| (y.max(0.0) as u32).min(th);
+    let (ax, ay, bx, by) = (clampx(x0 - 2.0), clampy(y0 - 2.0), clampx(x1 + 3.0), clampy(y1 + 3.0));
+    (bx > ax && by > ay).then_some((ax, ay, bx - ax, by - ay))
+}
+
+fn color_attachment(view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+    })
+}
+
+// ---------------------------------------------------------------- renderer
+
+impl Renderer {
+    /// `out_format` is the format of the final target; if it is not an sRGB
+    /// format the shader encodes sRGB itself (and dithers).
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, out_format: wgpu::TextureFormat, timestamps: bool) -> Self {
+        let encode_srgb = out_format.remove_srgb_suffix() == out_format;
+        let tex_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+
+        // Procedural assets, built in parallel.
+        let (lut, (noise, nebula)) = rayon::join(
+            || assets::blackbody_lut(256),
+            || rayon::join(|| assets::disk_noise(NOISE_SIZE), || assets::nebula_cube(NEBULA_SIZE)),
+        );
+
+        let lut_tex = texture(&device, "blackbody", lut.width, 1, 1, 1, HDR, tex_usage);
+        write_level(&queue, &lut_tex, 0, 0, &lut, 8);
+        let noise_tex = texture(&device, "disk noise", NOISE_SIZE, NOISE_SIZE, 1, noise.len() as u32, wgpu::TextureFormat::Rg8Unorm, tex_usage);
+        for (i, l) in noise.iter().enumerate() {
+            write_level(&queue, &noise_tex, i as u32, 0, l, 2);
+        }
+        let nebula_tex = texture(&device, "sky", NEBULA_SIZE, NEBULA_SIZE, 6, nebula[0].len() as u32, HDR, tex_usage);
+        for (face, levels) in nebula.iter().enumerate() {
+            for (i, l) in levels.iter().enumerate() {
+                write_level(&queue, &nebula_tex, i as u32, face as u32, l, 8);
+            }
+        }
+        let win_tex = texture(
+            &device,
+            "windows",
+            crate::art::WIN_TEX,
+            crate::art::WIN_TEX,
+            WIN_LAYERS,
+            mip_count(crate::art::WIN_TEX),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            tex_usage,
+        );
+        let card_tex = texture(
+            &device,
+            "tabs",
+            crate::art::CARD_W,
+            crate::art::CARD_H,
+            CARD_LAYERS,
+            mip_count(crate::art::CARD_W),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            tex_usage,
+        );
+
+        let samp = |mode: wgpu::AddressMode, aniso: u16| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: mode,
+                address_mode_v: mode,
+                address_mode_w: mode,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: aniso,
+                ..Default::default()
+            })
+        };
+        let samp_clamp = samp(wgpu::AddressMode::ClampToEdge, 1);
+        let samp_aniso = samp(wgpu::AddressMode::ClampToEdge, 8);
+        let samp_repeat = samp(wgpu::AddressMode::Repeat, 1);
+
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let panel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("panels"),
+            contents: bytemuck::cast_slice(&[GpuPanel::default(); MAX_PANELS as usize]),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        use wgpu::TextureViewDimension as D;
+        let bgl = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
+        };
+        let bgl_trace = bgl(
+            "trace",
+            &[
+                uniform_entry(0),
+                storage_entry(1),
+                tex_entry(2, D::D2, true),
+                tex_entry(3, D::D2, true),
+                sampler_entry(4),
+                sampler_entry(5),
+                tex_entry(6, D::D2Array, true),
+                tex_entry(7, D::D2Array, true),
+            ],
+        );
+        let bgl_comp = bgl(
+            "composite",
+            &[
+                uniform_entry(0),
+                storage_entry(1),
+                tex_entry(2, D::D2, true),
+                tex_entry(3, D::D2, false),
+                tex_entry(4, D::Cube, true),
+                tex_entry(5, D::D2Array, true),
+                tex_entry(6, D::D2Array, true),
+                tex_entry(7, D::D2, true),
+                sampler_entry(8),
+                sampler_entry(9),
+            ],
+        );
+        let bgl_bloom = bgl("bloom", &[uniform_entry(0), tex_entry(1, D::D2, true), sampler_entry(2)]);
+        let bgl_final = bgl(
+            "final",
+            &[uniform_entry(0), tex_entry(1, D::D2, false), tex_entry(2, D::D2, true), tex_entry(3, D::D2, false), sampler_entry(4)],
+        );
+
+        let m_trace = shader(&device, "trace", include_str!("shaders/trace.wgsl"));
+        let m_comp = shader(&device, "composite", include_str!("shaders/composite.wgsl"));
+        let m_bloom = shader(&device, "bloom", include_str!("shaders/bloom.wgsl"));
+        let m_final = shader(&device, "final", include_str!("shaders/final.wgsl"));
+
+        let p_trace = pipeline(&device, "trace", &bgl_trace, &m_trace, "fs_trace", &[target(HDR), target(ATTR)]);
+        // Photon ring: four more rays' emission, each a fifth, added on.
+        let ring_blend = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let p_trace_ring = pipeline(
+            &device,
+            "trace ring",
+            &bgl_trace,
+            &m_trace,
+            "fs_trace_ring",
+            &[
+                Some(wgpu::ColorTargetState {
+                    format: HDR,
+                    blend: Some(wgpu::BlendState { color: ring_blend, alpha: ring_blend }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState { format: ATTR, blend: None, write_mask: wgpu::ColorWrites::empty() }),
+            ],
+        );
+        let p_comp = pipeline(&device, "composite", &bgl_comp, &m_comp, "fs_composite", &[target(HDR)]);
+        let p_down0 = pipeline(&device, "bloom down 0", &bgl_bloom, &m_bloom, "fs_down_first", &[target(HDR)]);
+        let p_down = pipeline(&device, "bloom down", &bgl_bloom, &m_bloom, "fs_down", &[target(HDR)]);
+        let additive = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let p_up = pipeline(
+            &device,
+            "bloom up",
+            &bgl_bloom,
+            &m_bloom,
+            "fs_up",
+            &[Some(wgpu::ColorTargetState {
+                format: HDR,
+                blend: Some(wgpu::BlendState { color: additive, alpha: additive }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        );
+        let p_final = pipeline(&device, "final", &bgl_final, &m_final, "fs_final", &[target(out_format)]);
+
+        let timer = timestamps.then(|| {
+            let readback = (0..3)
+                .map(|_| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("timestamps readback"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                })
+                .collect();
+            GpuTimer {
+                queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("frame timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 2,
+                }),
+                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timestamps"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                readback,
+                state: (0..3).map(|_| Arc::new(AtomicU8::new(0))).collect(),
+                active: None,
+                period_ns: queue.get_timestamp_period(),
+            }
+        });
+
+        Renderer {
+            noise_view: view(&noise_tex, None),
+            lut_view: view(&lut_tex, None),
+            nebula_view: view(&nebula_tex, Some(D::Cube)),
+            win_view: view(&win_tex, Some(D::D2Array)),
+            card_view: view(&card_tex, Some(D::D2Array)),
+            win_tex,
+            card_tex,
+            device,
+            queue,
+            encode_srgb,
+            globals_buf,
+            panel_buf,
+            samp_clamp,
+            samp_aniso,
+            samp_repeat,
+            bgl_trace,
+            bgl_comp,
+            bgl_bloom,
+            bgl_final,
+            p_trace,
+            p_trace_ring,
+            p_comp,
+            p_down0,
+            p_down,
+            p_up,
+            p_final,
+            sized: None,
+            timer,
+            profile: None,
+            profile_ms: Vec::new(),
+        }
+    }
+
+    /// Enables per-pass GPU timing (used by --bench).
+    pub fn enable_profiling(&mut self) {
+        if self.timer.is_none() {
+            return;
+        }
+        let n = (PROFILE_PASSES.len() * 2) as u64;
+        let qs = self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("profile"),
+            ty: wgpu::QueryType::Timestamp,
+            count: n as u32,
+        });
+        let resolve = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("profile resolve"),
+            size: n * 8,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("profile read"),
+            size: n * 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.profile = Some((qs, resolve, read));
+    }
+
+    /// Reads back per-pass times after a frame has completed (blocking).
+    pub fn read_profile(&mut self) {
+        let Some((_, _, read)) = &self.profile else { return };
+        read.map_async(wgpu::MapMode::Read, .., |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let period = self.queue.get_timestamp_period() as f64;
+        let mut out = Vec::new();
+        if let Ok(data) = read.get_mapped_range(..) {
+            let ts: Vec<u64> = data.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            for (i, name) in PROFILE_PASSES.iter().enumerate() {
+                let (a, b) = (ts[i * 2], ts[i * 2 + 1]);
+                out.push((name.to_string(), b.saturating_sub(a) as f64 * period / 1e6));
+            }
+        }
+        read.unmap();
+        self.profile_ms = out;
+    }
+
+    pub fn encodes_srgb(&self) -> bool {
+        self.encode_srgb
+    }
+
+    /// (Re)creates everything that depends on the output size.
+    pub fn resize(&mut self, w: u32, h: u32) {
+        let (w, h) = (w.max(16), h.max(16));
+        if self.sized.as_ref().is_some_and(|s| s.w == w && s.h == h) {
+            return;
+        }
+        let d = &self.device;
+        let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let g_emis = view(&texture(d, "g emission", w, h, 1, 1, HDR, rt), None);
+        let g_attr = view(&texture(d, "g attributes", w, h, 1, 1, ATTR, rt), None);
+        let hdr = view(&texture(d, "hdr", w, h, 1, 1, HDR, rt), None);
+        let mut bloom = Vec::new();
+        let (mut bw, mut bh) = (w, h);
+        for i in 0..BLOOM_LEVELS {
+            bw = (bw / 2).max(1);
+            bh = (bh / 2).max(1);
+            bloom.push(view(&texture(d, &format!("bloom {i}"), bw, bh, 1, 1, HDR, rt), None));
+        }
+        let hud = texture(
+            d,
+            "hud",
+            w,
+            h,
+            1,
+            1,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let hud_view = view(&hud, None);
+
+        let g = || self.globals_buf.as_entire_binding();
+        let bg_trace = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("trace"),
+            layout: &self.bgl_trace,
+            entries: &[
+                res(0, g()),
+                res(1, self.panel_buf.as_entire_binding()),
+                res(2, tv(&self.noise_view)),
+                res(3, tv(&self.lut_view)),
+                res(4, wgpu::BindingResource::Sampler(&self.samp_repeat)),
+                res(5, wgpu::BindingResource::Sampler(&self.samp_clamp)),
+                res(6, tv(&self.win_view)),
+                res(7, tv(&self.card_view)),
+            ],
+        });
+        let bg_comp = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite"),
+            layout: &self.bgl_comp,
+            entries: &[
+                res(0, g()),
+                res(1, self.panel_buf.as_entire_binding()),
+                res(2, tv(&g_emis)),
+                res(3, tv(&g_attr)),
+                res(4, tv(&self.nebula_view)),
+                res(5, tv(&self.win_view)),
+                res(6, tv(&self.card_view)),
+                res(7, tv(&self.lut_view)),
+                res(8, wgpu::BindingResource::Sampler(&self.samp_clamp)),
+                res(9, wgpu::BindingResource::Sampler(&self.samp_aniso)),
+            ],
+        });
+        let bloom_bg = |src: &wgpu::TextureView| {
+            d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bloom"),
+                layout: &self.bgl_bloom,
+                entries: &[res(0, g()), res(1, tv(src)), res(2, wgpu::BindingResource::Sampler(&self.samp_clamp))],
+            })
+        };
+        let bg_down = (0..BLOOM_LEVELS).map(|i| bloom_bg(if i == 0 { &hdr } else { &bloom[i - 1] })).collect();
+        let bg_up = (0..BLOOM_LEVELS - 1).map(|i| bloom_bg(&bloom[i + 1])).collect();
+        let bg_final = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("final"),
+            layout: &self.bgl_final,
+            entries: &[
+                res(0, g()),
+                res(1, tv(&hdr)),
+                res(2, tv(&bloom[0])),
+                res(3, tv(&hud_view)),
+                res(4, wgpu::BindingResource::Sampler(&self.samp_clamp)),
+            ],
+        });
+        self.sized = Some(Sized { w, h, g_emis, g_attr, hdr, bloom, hud, bg_trace, bg_comp, bg_down, bg_up, bg_final });
+    }
+
+    /// Uploads a panel texture (all mip levels) into a layer.
+    pub fn upload_panel(&self, window: bool, layer: u32, levels: &[MipLevel]) {
+        let tex = if window { &self.win_tex } else { &self.card_tex };
+        let max_mips = tex.mip_level_count();
+        for (i, l) in levels.iter().enumerate().take(max_mips as usize) {
+            write_level(&self.queue, tex, i as u32, layer, l, 4);
+        }
+    }
+
+    /// Uploads the HUD overlay (RGBA8, the size of the output).
+    pub fn upload_hud(&self, rgba: &[u8], w: u32, h: u32) {
+        let Some(s) = &self.sized else { return };
+        if w != s.w || h != s.h {
+            return;
+        }
+        let level = MipLevel { width: w, height: h, data: Vec::new() };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &s.hud,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(level.width * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Records one frame into a command buffer. The trace pass covers the
+    /// top-left `trace` pixels of the g-buffer.
+    pub fn render(
+        &mut self,
+        target_view: &wgpu::TextureView,
+        globals: &Globals,
+        panels: &[GpuPanel],
+    ) -> wgpu::CommandBuffer {
+        let s = self.sized.as_ref().expect("resize() before render()");
+        let tw = (globals.res[2] as u32).clamp(1, s.w);
+        let th = (globals.res[3] as u32).clamp(1, s.h);
+        let ring = ring_rect(globals, tw, th);
+        let mut globals = *globals;
+        globals.ring = [if ring.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        if !panels.is_empty() {
+            let n = panels.len().min(MAX_PANELS as usize);
+            self.queue.write_buffer(&self.panel_buf, 0, bytemuck::cast_slice(&panels[..n]));
+        }
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+
+        // Claim an idle timestamp slot, if timing is available.
+        let timing = match &mut self.timer {
+            Some(t) => {
+                t.active = t.state.iter().position(|st| st.load(Ordering::Acquire) == 0);
+                t.active.is_some()
+            }
+            None => false,
+        };
+        let qs = self.timer.as_ref().map(|t| &t.queries);
+        let ts = |begin: bool| {
+            if !timing {
+                return None;
+            }
+            Some(wgpu::RenderPassTimestampWrites {
+                query_set: qs.unwrap(),
+                beginning_of_pass_write_index: begin.then_some(0),
+                end_of_pass_write_index: (!begin).then_some(1),
+            })
+        };
+
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let prof = self.profile.as_ref().map(|p| &p.0);
+        let pw = |pass: usize, begin: bool, end: bool| {
+            if !begin && !end {
+                return None;
+            }
+            prof.map(|q| wgpu::RenderPassTimestampWrites {
+                query_set: q,
+                beginning_of_pass_write_index: begin.then_some(pass as u32 * 2),
+                end_of_pass_write_index: end.then_some(pass as u32 * 2 + 1),
+            })
+        };
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("trace"),
+                color_attachments: &[color_attachment(&s.g_emis, clear), color_attachment(&s.g_attr, clear)],
+                depth_stencil_attachment: None,
+                timestamp_writes: if prof.is_some() { pw(0, true, true) } else { ts(true) },
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.p_trace);
+            pass.set_bind_group(0, &s.bg_trace, &[]);
+            pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, tw, th);
+            pass.draw(0..3, 0..1);
+            if let Some((x, y, w, h)) = ring {
+                pass.set_pipeline(&self.p_trace_ring);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..3, 0..4);
+            }
+        }
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("composite"),
+                color_attachments: &[color_attachment(&s.hdr, clear)],
+                depth_stencil_attachment: None,
+                timestamp_writes: pw(1, true, true),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.p_comp);
+            pass.set_bind_group(0, &s.bg_comp, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        for i in 0..BLOOM_LEVELS {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bloom down"),
+                color_attachments: &[color_attachment(&s.bloom[i], clear)],
+                depth_stencil_attachment: None,
+                timestamp_writes: pw(2, i == 0, i == BLOOM_LEVELS - 1),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(if i == 0 { &self.p_down0 } else { &self.p_down });
+            pass.set_bind_group(0, &s.bg_down[i], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        for i in (0..BLOOM_LEVELS - 1).rev() {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bloom up"),
+                color_attachments: &[color_attachment(&s.bloom[i], wgpu::LoadOp::Load)],
+                depth_stencil_attachment: None,
+                timestamp_writes: pw(3, i == BLOOM_LEVELS - 2, i == 0),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.p_up);
+            pass.set_bind_group(0, &s.bg_up[i], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("final"),
+                color_attachments: &[color_attachment(target_view, clear)],
+                depth_stencil_attachment: None,
+                timestamp_writes: if prof.is_some() { pw(4, true, true) } else { ts(false) },
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.p_final);
+            pass.set_bind_group(0, &s.bg_final, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let Some((q, resolve, read)) = &self.profile {
+            let n = (PROFILE_PASSES.len() * 2) as u32;
+            enc.resolve_query_set(q, 0..n, resolve, 0);
+            enc.copy_buffer_to_buffer(resolve, 0, read, 0, n as u64 * 8);
+        }
+        if let (true, false, Some(t)) = (timing, self.profile.is_some(), &self.timer) {
+            if let Some(slot) = t.active {
+                enc.resolve_query_set(&t.queries, 0..2, &t.resolve, 0);
+                enc.copy_buffer_to_buffer(&t.resolve, 0, &t.readback[slot], 0, 16);
+            }
+        }
+        enc.finish()
+    }
+
+    /// Call right after submitting the frame's command buffer.
+    pub fn after_submit(&mut self) {
+        if let Some(t) = &mut self.timer {
+            if let Some(slot) = t.active.take() {
+                let st = t.state[slot].clone();
+                st.store(1, Ordering::Release);
+                t.readback[slot].map_async(wgpu::MapMode::Read, .., move |r| {
+                    st.store(if r.is_ok() { 2 } else { 0 }, Ordering::Release);
+                });
+            }
+        }
+    }
+
+    /// GPU time of the most recent finished frame, in milliseconds.
+    pub fn poll_gpu_ms(&mut self) -> Option<f32> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let t = self.timer.as_mut()?;
+        let mut latest = None;
+        for (i, st) in t.state.iter().enumerate() {
+            if st.load(Ordering::Acquire) == 2 {
+                {
+                    let Ok(data) = t.readback[i].get_mapped_range(..) else { continue };
+                    let a = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                    let b = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                    if b > a {
+                        latest = Some((b - a) as f32 * t.period_ns / 1.0e6);
+                    }
+                }
+                t.readback[i].unmap();
+                st.store(0, Ordering::Release);
+            }
+        }
+        latest
+    }
+}

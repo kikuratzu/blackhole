@@ -1,0 +1,863 @@
+//! The scene: camera, the floating panels (windows and tabs), their motion in
+//! the hole's gravity, and a CPU copy of the GPU ray tracer. Picking and
+//! dragging follow the same bent light paths that are drawn, so a panel seen
+//! through the lens can be grabbed exactly where it appears.
+
+use crate::render::GpuPanel;
+use glam::{DVec2, DVec3};
+
+/// GM in units where r_s = 1 and c = 1.
+pub const GM: f64 = 0.5;
+pub const DISK_IN: f64 = 3.0;
+pub const DISK_OUT: f64 = 14.0;
+pub const MAX_PANELS: usize = 32;
+
+// Integration constants shared with trace.wgsl.
+const MAX_STEPS: usize = 400;
+/// Ray step in orbital angle: H_COEF * r, kept within [H_MIN, H_MAX], and
+/// never more than STEP_K * r of path. Light bends strongly only close to
+/// the hole, so steps can grow with distance (shared with trace.wgsl).
+pub const H_MIN: f64 = 0.05;
+pub const H_COEF: f64 = 0.02;
+pub const H_MAX: f64 = 0.3;
+pub const STEP_K: f64 = 0.3;
+
+pub fn step_size(u: f64, du: f64) -> f64 {
+    (H_COEF / u).clamp(H_MIN, H_MAX).min(STEP_K * u / (u * u + du * du).sqrt())
+}
+
+/// Real seconds an object takes to fade at the horizon.
+const FALL_SECONDS: f64 = 3.2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Window,
+    Tab,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Motion {
+    /// Floating in place.
+    Parked { anchor: DVec3 },
+    /// Gliding to a spot, then parking there or setting off with `orbit_vel`.
+    Homing { target: DVec3, orbit_vel: Option<DVec3> },
+    /// Moving freely under gravity.
+    Free,
+    /// Being dragged.
+    Held,
+    /// Crossing the horizon.
+    Falling { t: f64, r0: f64 },
+}
+
+pub struct PanelObj {
+    pub kind: Kind,
+    pub layer: u32,
+    pub uv_scale: [f32; 2],
+    pub half: DVec2,
+    pub title: String,
+    pub pos: DVec3,
+    pub vel: DVec3,
+    pub motion: Motion,
+    pub highlight: f32,
+    pub fade: f32,
+    pub stretch: f64,
+    /// Overall size factor: panels are squeezed near the hole.
+    pub shrink: f64,
+    /// Progress of the panel's appearance (it grows in); may start below 0
+    /// to wait its turn.
+    pub appear: f32,
+    pub gone: bool,
+    pub phase: f64,
+    pub slot: usize,
+}
+
+// ---------------------------------------------------------------- camera
+
+pub struct Camera {
+    pub yaw: f64,
+    pub pitch: f64,
+    pub dist: f64,
+    pub t_yaw: f64,
+    pub t_pitch: f64,
+    pub t_dist: f64,
+    pub fov_y: f64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Basis {
+    pub pos: DVec3,
+    pub fwd: DVec3,
+    pub right: DVec3,
+    pub up: DVec3,
+    pub tan_half: f64,
+    pub aspect: f64,
+}
+
+impl Basis {
+    /// Ray direction through normalised device coordinates (y up).
+    pub fn ray(&self, ndc: DVec2) -> DVec3 {
+        (self.fwd + self.right * (ndc.x * self.tan_half * self.aspect) + self.up * (ndc.y * self.tan_half))
+            .normalize()
+    }
+}
+
+impl Camera {
+    pub fn new() -> Self {
+        let (yaw, pitch, dist) = (0.0, 0.11, 30.0);
+        Camera { yaw, pitch, dist, t_yaw: yaw, t_pitch: pitch, t_dist: dist, fov_y: 50f64.to_radians() }
+    }
+
+    pub fn update(&mut self, dt: f64) {
+        let k = 1.0 - (-dt * 9.0).exp();
+        self.t_pitch = self.t_pitch.clamp(-1.35, 1.35);
+        self.t_dist = self.t_dist.clamp(6.0, 90.0);
+        self.yaw += (self.t_yaw - self.yaw) * k;
+        self.pitch += (self.t_pitch - self.pitch) * k;
+        self.dist *= (self.t_dist / self.dist).powf(k);
+    }
+
+    pub fn basis(&self, aspect: f64) -> Basis {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let pos = DVec3::new(cp * sy, sp, -cp * cy) * self.dist;
+        let fwd = (-pos).normalize();
+        let right = fwd.cross(DVec3::Y).normalize();
+        let up = right.cross(fwd);
+        Basis { pos, fwd, right, up, tan_half: (self.fov_y * 0.5).tan(), aspect }
+    }
+}
+
+// ---------------------------------------------------------------- geometry
+
+/// A panel as a flat parallelogram, in the form both tracers use.
+#[derive(Clone, Copy)]
+pub struct Geom {
+    pub center: DVec3,
+    pub normal: DVec3,
+    pub d: f64,
+    pub d1: DVec3,
+    pub d2: DVec3,
+    pub hw: f64,
+    pub hh: f64,
+    pub rc: f64,
+    pub bound: f64,
+    /// Unstretched half axes (camera right and up, scaled).
+    pub ax: DVec3,
+    pub ay: DVec3,
+    /// Actual (possibly stretched) half axes.
+    pub sa: DVec3,
+    pub sb: DVec3,
+}
+
+impl Geom {
+    pub fn inside(&self, a: f64, b: f64) -> bool {
+        if a.abs() > 1.0 || b.abs() > 1.0 {
+            return false;
+        }
+        let qx = a.abs() * self.hw - (self.hw - self.rc);
+        let qy = b.abs() * self.hh - (self.hh - self.rc);
+        if qx <= 0.0 || qy <= 0.0 {
+            return true;
+        }
+        qx * qx + qy * qy <= self.rc * self.rc
+    }
+}
+
+impl PanelObj {
+    /// Size factor while appearing: grows in with a slight overshoot.
+    pub fn appear_scale(&self) -> f64 {
+        let x = (self.appear as f64).clamp(0.0, 1.0) - 1.0;
+        (1.0 + 2.70158 * x * x * x + 1.70158 * x * x).max(0.01)
+    }
+
+    /// Extra frequency factor while crossing the horizon: seen from afar,
+    /// light from something falling in is redshifted away exponentially.
+    pub fn redshift(&self) -> f64 {
+        match self.motion {
+            Motion::Falling { t, .. } => (-3.2 * t.min(1.0)).exp(),
+            _ => 1.0,
+        }
+    }
+}
+
+pub fn geom(p: &PanelObj, b: &Basis) -> Geom {
+    let k = p.shrink * p.appear_scale();
+    let ax = b.right * (p.half.x * k);
+    let ay = b.up * (p.half.y * k);
+    let (mut a, mut c) = (ax, ay);
+    if p.stretch > 1.0001 {
+        // Tidal stretching: longer along the radius, much thinner across it.
+        let rh = p.pos.normalize_or_zero();
+        let s = p.stretch;
+        let f = |x: DVec3| {
+            let along = rh * x.dot(rh);
+            (x - along) / s + along * s.sqrt()
+        };
+        a = f(a);
+        c = f(c);
+    }
+    let normal = a.cross(c).normalize_or(-b.fwd);
+    let (aa, ac, cc) = (a.dot(a), a.dot(c), c.dot(c));
+    let det = (aa * cc - ac * ac).max(1e-12);
+    let hw = aa.sqrt();
+    let hh = cc.sqrt();
+    let corner: f64 = match p.kind {
+        Kind::Window => 0.14,
+        Kind::Tab => 0.11,
+    };
+    Geom {
+        center: p.pos,
+        normal,
+        d: normal.dot(p.pos),
+        d1: (a * cc - c * ac) / det,
+        d2: (c * aa - a * ac) / det,
+        hw,
+        hh,
+        rc: corner.min(hw.min(hh) * 0.5),
+        bound: hw + hh,
+        ax,
+        ay,
+        sa: a,
+        sb: c,
+    }
+}
+
+// ---------------------------------------------------------------- CPU tracer
+
+pub struct Segment {
+    pub p0: DVec3,
+    pub p1: DVec3,
+    pub len: f64,
+    pub path0: f64,
+}
+
+pub enum End {
+    Captured,
+    Escaped,
+    Stopped,
+    Exhausted,
+}
+
+/// Marches a light ray exactly as trace.wgsl does, handing each straight
+/// segment to `f` until it returns true.
+pub fn march(cam: DVec3, dir: DVec3, esc_u: f64, mut f: impl FnMut(&Segment) -> bool) -> End {
+    let r0 = cam.length();
+    let e1 = cam / r0;
+    let cos_psi = dir.dot(e1);
+    let perp = dir - e1 * cos_psi;
+    let mut sin_psi = perp.length();
+    let e2 = if sin_psi < 1e-9 {
+        sin_psi = 1e-9;
+        let helper = if e1.x.abs() > 0.9 { DVec3::Y } else { DVec3::X };
+        e1.cross(helper).normalize()
+    } else {
+        perp / sin_psi
+    };
+    let mut u = 1.0 / r0;
+    let mut du = -u * cos_psi / sin_psi;
+    let mut phi = 0.0f64;
+    let mut pos = cam;
+    let mut path = 0.0;
+    for _ in 0..MAX_STEPS {
+        let h = step_size(u, du);
+        let k1 = 1.5 * u * u - u;
+        let u2 = u + 0.5 * h * du;
+        let v2 = du + 0.5 * h * k1;
+        let k2 = 1.5 * u2 * u2 - u2;
+        let u3 = u + 0.5 * h * v2;
+        let v3 = du + 0.5 * h * k2;
+        let k3 = 1.5 * u3 * u3 - u3;
+        let u4 = u + h * v3;
+        let v4 = du + h * k3;
+        let k4 = 1.5 * u4 * u4 - u4;
+        let un = u + h / 6.0 * (du + 2.0 * v2 + 2.0 * v3 + v4);
+        let dun = du + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        let phin = phi + h;
+        if un >= 1.0 {
+            return End::Captured;
+        }
+        let posn = (e1 * phin.cos() + e2 * phin.sin()) / un;
+        let seg = Segment { p0: pos, p1: posn, len: (posn - pos).length(), path0: path };
+        if f(&seg) {
+            return End::Stopped;
+        }
+        path += seg.len;
+        u = un;
+        du = dun;
+        phi = phin;
+        pos = posn;
+        if u < esc_u && du < 0.0 {
+            return End::Escaped;
+        }
+    }
+    End::Exhausted
+}
+
+pub struct Hit {
+    /// Index into the geometry list.
+    pub index: usize,
+    pub a: f64,
+    pub b: f64,
+    /// Path length from the camera to the hit.
+    pub s: f64,
+}
+
+pub fn pick(cam: DVec3, dir: DVec3, esc_u: f64, geoms: &[Geom]) -> Option<Hit> {
+    let mut best: Option<Hit> = None;
+    march(cam, dir, esc_u, |seg| {
+        let mut bt = 2.0;
+        for (i, g) in geoms.iter().enumerate() {
+            let s0 = g.normal.dot(seg.p0) - g.d;
+            let s1 = g.normal.dot(seg.p1) - g.d;
+            if s0 * s1 <= 0.0 && s0 != s1 {
+                let t = s0 / (s0 - s1);
+                if t < bt {
+                    let q = seg.p0 + (seg.p1 - seg.p0) * t - g.center;
+                    let (a, b) = (q.dot(g.d1), q.dot(g.d2));
+                    if g.inside(a, b) {
+                        bt = t;
+                        best = Some(Hit { index: i, a, b, s: seg.path0 + seg.len * t });
+                    }
+                }
+            }
+        }
+        bt <= 1.0
+    });
+    best
+}
+
+/// The point a path length `s` along the (bent) ray.
+pub fn point_at(cam: DVec3, dir: DVec3, esc_u: f64, s: f64) -> DVec3 {
+    let mut found = None;
+    let mut last = cam;
+    let mut last_dir = dir;
+    let mut walked = 0.0;
+    let end = march(cam, dir, esc_u, |seg| {
+        if seg.path0 + seg.len >= s {
+            let t = ((s - seg.path0) / seg.len.max(1e-9)).clamp(0.0, 1.0);
+            found = Some(seg.p0 + (seg.p1 - seg.p0) * t);
+            return true;
+        }
+        last = seg.p1;
+        last_dir = (seg.p1 - seg.p0).normalize_or(last_dir);
+        walked = seg.path0 + seg.len;
+        false
+    });
+    match (found, end) {
+        (Some(p), _) => p,
+        (None, End::Captured) => last,
+        (None, _) => last + last_dir * (s - walked).max(0.0),
+    }
+}
+
+// ---------------------------------------------------------------- physics
+
+/// Paczyński–Wiita gravity: Newtonian form with the right ISCO and plunge.
+fn accel(p: DVec3) -> DVec3 {
+    let r = p.length().max(1.05);
+    -p / r * (GM / ((r - 1.0) * (r - 1.0)))
+}
+
+pub fn circular_speed(r: f64) -> f64 {
+    (GM * r).sqrt() / (r - 1.0)
+}
+
+// ---------------------------------------------------------------- scene
+
+pub struct Scene {
+    pub panels: Vec<PanelObj>,
+    pub cam: Camera,
+    pub time: f64,
+    pub time_scale: f64,
+    pub paused: bool,
+    pub doppler: f32,
+    pub doppler_target: f32,
+    pub auto_orbit: bool,
+    pub events: Vec<String>,
+}
+
+fn hash01(i: usize, salt: u64) -> f64 {
+    let mut h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 29;
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Scene {
+            panels: Vec::new(),
+            cam: Camera::new(),
+            time: 0.0,
+            time_scale: 6.0,
+            paused: false,
+            doppler: 1.0,
+            doppler_target: 1.0,
+            auto_orbit: true,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn clear_panels(&mut self) {
+        self.panels.clear();
+    }
+
+    /// Adds a panel; call `arrange` once all have been added.
+    pub fn add_panel(&mut self, kind: Kind, layer: u32, uv_scale: [f32; 2], half: DVec2, title: String) {
+        let slot = self.panels.iter().filter(|p| p.kind == kind).count();
+        let i = self.panels.len();
+        // Start far away, so panels sweep in when they are arranged.
+        let a = hash01(i, 1) * std::f64::consts::TAU;
+        let start = DVec3::new(a.cos() * 60.0, 6.0 + 10.0 * hash01(i, 2), a.sin() * 60.0 + 30.0);
+        self.panels.push(PanelObj {
+            kind,
+            layer,
+            uv_scale,
+            half,
+            title,
+            pos: start,
+            vel: DVec3::ZERO,
+            motion: Motion::Homing { target: start, orbit_vel: None },
+            highlight: 0.0,
+            fade: 1.0,
+            stretch: 1.0,
+            shrink: 1.0,
+            appear: -0.07 * i as f32,
+            gone: false,
+            phase: hash01(i, 3) * std::f64::consts::TAU,
+            slot,
+        });
+    }
+
+    /// Home position of every panel, laid out around the current view:
+    /// windows on an arc behind the hole, tabs in a belt of inclined orbits.
+    fn homes(&self) -> Vec<(DVec3, Option<DVec3>)> {
+        let n_win = self.panels.iter().filter(|p| p.kind == Kind::Window).count();
+        let n_tab = self.panels.iter().filter(|p| p.kind == Kind::Tab).count();
+        let b = self.cam.basis(1.6);
+        let back = DVec3::new(b.fwd.x, 0.0, b.fwd.z).normalize_or(DVec3::Z);
+        let side = back.cross(DVec3::Y).normalize();
+
+        self.panels
+            .iter()
+            .map(|p| match p.kind {
+                Kind::Window => {
+                    let n = n_win.max(1) as f64;
+                    let k = p.slot as f64;
+                    // Fan out from the middle: 0, +1, -1, +2, -2 ...
+                    let order = if p.slot % 2 == 1 { (p.slot as f64 + 1.0) / 2.0 } else { -(p.slot as f64) / 2.0 };
+                    let spread = (n - 1.0).max(1.0);
+                    let theta = order / spread * 2.0 * 1.35_f64.min(0.35 * n);
+                    let radius = 17.0 + 1.5 * (k % 2.0);
+                    let height = 4.2 + 1.4 * ((k * 1.7).sin());
+                    let pos = side * (theta.sin() * radius) + back * (theta.cos() * radius) + DVec3::Y * height;
+                    (pos, None)
+                }
+                Kind::Tab => {
+                    let n = n_tab.max(1) as f64;
+                    let i = p.slot;
+                    let r = 9.5 + 6.5 * (i as f64 / n) + 0.8 * hash01(i, 7);
+                    let incl = (0.10 + 0.22 * hash01(i, 8)) * if i % 2 == 0 { 1.0 } else { -1.0 };
+                    let node = hash01(i, 9) * std::f64::consts::TAU;
+                    let ph = (i as f64 / n) * std::f64::consts::TAU * 2.618 + hash01(i, 10);
+                    let nodev = DVec3::new(node.cos(), 0.0, node.sin());
+                    let w = DVec3::new(-node.sin(), 0.0, node.cos()) * incl.cos() + DVec3::Y * incl.sin();
+                    let pos = (nodev * ph.cos() + w * ph.sin()) * r;
+                    let vel = (w * ph.cos() - nodev * ph.sin()) * circular_speed(r);
+                    (pos, Some(vel))
+                }
+            })
+            .collect()
+    }
+
+    /// Sends every panel (back) to its home, animated.
+    pub fn arrange(&mut self) {
+        let homes = self.homes();
+        for (p, (target, orbit_vel)) in self.panels.iter_mut().zip(homes) {
+            p.gone = false;
+            p.stretch = 1.0;
+            p.shrink = 1.0;
+            if matches!(p.motion, Motion::Falling { .. }) || p.fade < 0.05 {
+                let a = p.phase;
+                p.pos = DVec3::new(a.cos() * 60.0, 8.0, a.sin() * 60.0 + 30.0);
+                p.fade = 1.0;
+                p.appear = 0.0;
+            }
+            p.vel = DVec3::ZERO;
+            p.motion = Motion::Homing { target, orbit_vel };
+        }
+    }
+
+    /// Puts every panel at its home immediately (for still renders).
+    pub fn settle(&mut self) {
+        let homes = self.homes();
+        for (p, (target, orbit_vel)) in self.panels.iter_mut().zip(homes) {
+            p.pos = target;
+            p.fade = 1.0;
+            p.appear = 1.0;
+            Self::finish_homing(p, target, orbit_vel);
+        }
+    }
+
+    fn finish_homing(p: &mut PanelObj, target: DVec3, orbit_vel: Option<DVec3>) {
+        match orbit_vel {
+            Some(v) => {
+                p.vel = v;
+                p.motion = Motion::Free;
+            }
+            None => {
+                p.vel = DVec3::ZERO;
+                p.motion = Motion::Parked { anchor: target };
+            }
+        }
+    }
+
+    /// Lets go of everything at once: it all falls into the hole.
+    pub fn drop_all(&mut self) {
+        for p in &mut self.panels {
+            if p.gone || matches!(p.motion, Motion::Falling { .. } | Motion::Held) {
+                continue;
+            }
+            let r = p.pos.length();
+            let t = DVec3::Y.cross(p.pos).normalize_or(DVec3::X);
+            p.vel = t * circular_speed(r) * 0.35;
+            p.motion = Motion::Free;
+        }
+    }
+
+    /// Sets every panel on a circular orbit through its current position.
+    pub fn orbit_all(&mut self) {
+        for p in &mut self.panels {
+            if p.gone || matches!(p.motion, Motion::Falling { .. } | Motion::Held) {
+                continue;
+            }
+            let r = p.pos.length().max(4.0);
+            let t = DVec3::Y.cross(p.pos).normalize_or(DVec3::X);
+            p.vel = t * circular_speed(r);
+            p.motion = Motion::Free;
+        }
+    }
+
+    pub fn start_fall(p: &mut PanelObj) {
+        p.motion = Motion::Falling { t: 0.0, r0: p.pos.length().max(1.2) };
+    }
+
+    pub fn update(&mut self, dt_real: f64) {
+        let dt_real = dt_real.min(0.1);
+        let dt = if self.paused { 0.0 } else { dt_real * self.time_scale };
+        self.time += dt;
+        self.cam.update(dt_real);
+        let kd = 1.0 - (-dt_real * 4.0).exp() as f32;
+        self.doppler += (self.doppler_target - self.doppler) * kd;
+        let time = self.time;
+
+        for p in &mut self.panels {
+            if p.gone {
+                continue;
+            }
+            if !matches!(p.motion, Motion::Falling { .. }) {
+                p.fade = (p.fade + dt_real as f32 * 1.4).min(1.0);
+                p.appear = (p.appear + dt_real as f32 / 0.6).min(1.0);
+                p.stretch = 1.0;
+                // Squeezed as it nears the hole (only when let go).
+                let target = if matches!(p.motion, Motion::Free) {
+                    let r = p.pos.length();
+                    let x = ((r - 1.6) / (4.5 - 1.6)).clamp(0.0, 1.0);
+                    0.35 + 0.65 * x * x * (3.0 - 2.0 * x)
+                } else {
+                    1.0
+                };
+                p.shrink += (target - p.shrink) * (1.0 - (-dt_real * 6.0).exp());
+            }
+            match p.motion {
+                Motion::Parked { anchor } => {
+                    let bob = DVec3::new(0.0, (time * 0.045 + p.phase).sin() * 0.15, 0.0);
+                    let k = 1.0 - (-dt_real * 3.0).exp();
+                    p.pos += (anchor + bob - p.pos) * k;
+                    p.vel = DVec3::ZERO;
+                    if anchor.length() < 2.3 {
+                        p.motion = Motion::Free;
+                    }
+                }
+                Motion::Homing { target, orbit_vel } => {
+                    let k = 1.0 - (-dt_real * 2.2).exp();
+                    p.pos += (target - p.pos) * k;
+                    if p.pos.distance(target) < 0.05 {
+                        p.pos = target;
+                        Self::finish_homing(p, target, orbit_vel);
+                    }
+                }
+                Motion::Free => {
+                    if dt > 0.0 {
+                        let n = (dt / 0.15).ceil().max(1.0) as usize;
+                        let h = dt / n as f64;
+                        for _ in 0..n {
+                            let a0 = accel(p.pos);
+                            p.pos += p.vel * h + a0 * (0.5 * h * h);
+                            let a1 = accel(p.pos);
+                            p.vel += (a0 + a1) * (0.5 * h);
+                            if p.pos.length() < 1.9 {
+                                break;
+                            }
+                        }
+                        let r = p.pos.length();
+                        if r < 1.9 {
+                            Self::start_fall(p);
+                        } else if r > 75.0 && p.vel.dot(p.pos) > 0.0 {
+                            // Soft outer wall, so thrown things come back.
+                            let rh = p.pos / r;
+                            let vr = p.vel.dot(rh);
+                            p.vel -= rh * (1.6 * vr);
+                        }
+                        let speed = p.vel.length();
+                        if speed > 0.9 {
+                            p.vel *= 0.9 / speed;
+                        }
+                    }
+                }
+                Motion::Held => {}
+                Motion::Falling { t, r0 } => {
+                    if !self.paused {
+                        let t = t + dt_real / FALL_SECONDS;
+                        let e = t.min(1.0);
+                        // Seen from far away, the approach to the horizon slows to a
+                        // stop while the light reddens and fades (in the shader).
+                        let r = 1.0 + (r0 - 1.0) * (-4.5 * e).exp();
+                        let (s, c) = (dt_real * 0.9 * (1.0 - e)).sin_cos();
+                        let d = p.pos.normalize_or(DVec3::X);
+                        let rot = DVec3::new(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+                        p.pos = rot * r;
+                        p.vel = DVec3::ZERO;
+                        p.stretch = 1.0 + 3.0 * e * e;
+                        p.shrink = 0.37 * (1.0 - 0.6 * e * e * (3.0 - 2.0 * e));
+                        p.fade = ((1.0 - e) as f32).powf(1.2);
+                        if t >= 1.0 {
+                            p.gone = true;
+                            self.events.push(format!("“{}” crossed the event horizon", short(&p.title, 48)));
+                        }
+                        p.motion = Motion::Falling { t, r0 };
+                    }
+                }
+            }
+        }
+    }
+
+    /// The radius beyond which rays count as escaped.
+    /// 1/r beyond which nothing is left to hit: outside the disk and all
+    /// panels. Rays leaving past it are finished analytically.
+    pub fn escape_u(&self, b: &Basis) -> f64 {
+        let mut far = DISK_OUT;
+        for p in &self.panels {
+            if !p.gone && p.fade > 0.001 {
+                let g = geom(p, b);
+                far = far.max(p.pos.length() + g.sa.length() + g.sb.length());
+            }
+        }
+        1.0 / (far + 0.5)
+    }
+
+    /// GPU panel data, the scene index of each, and their geometry.
+    pub fn build(&self, b: &Basis) -> (Vec<GpuPanel>, Vec<usize>, Vec<Geom>) {
+        let mut gpu = Vec::new();
+        let mut map = Vec::new();
+        let mut geoms = Vec::new();
+        for (i, p) in self.panels.iter().enumerate() {
+            if p.gone || p.fade <= 0.001 || gpu.len() >= MAX_PANELS {
+                continue;
+            }
+            let g = geom(p, b);
+            let mut v = p.vel;
+            if v.length() > 0.9 {
+                v *= 0.9 / v.length();
+            }
+            let f = |x: DVec3, w: f64| [x.x as f32, x.y as f32, x.z as f32, w as f32];
+            gpu.push(GpuPanel {
+                center: f(g.center, g.bound),
+                normal: f(g.normal, g.d),
+                d1: f(g.d1, g.hw),
+                d2: f(g.d2, g.hh),
+                vel: f(v, p.highlight as f64),
+                tex: [
+                    p.uv_scale[0],
+                    p.uv_scale[1],
+                    p.layer as f32,
+                    if p.kind == Kind::Window { 0.0 } else { 1.0 },
+                ],
+                style: [g.rc as f32, p.fade, p.redshift() as f32, 0.0],
+                ax: f(g.sa, 0.0),
+                ay: f(g.sb, 0.0),
+            });
+            map.push(i);
+            geoms.push(g);
+        }
+        (gpu, map, geoms)
+    }
+}
+
+pub fn short(s: &str, n: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n - 1).collect::<String>() + "…"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_scene() -> Scene {
+        let mut s = Scene::new();
+        for i in 0..3 {
+            s.add_panel(Kind::Window, i, [1.0, 0.75], DVec2::new(3.2, 2.4), format!("window {i}"));
+        }
+        for i in 0..8 {
+            s.add_panel(Kind::Tab, i, [1.0, 1.0], DVec2::new(1.6, 0.5), format!("tab {i}"));
+        }
+        s.settle();
+        s
+    }
+
+    /// A screen point (ndc) where panel `want` is hit near its middle.
+    fn find(s: &Scene, b: &Basis, want: usize) -> Option<(DVec2, Hit)> {
+        let (_, map, geoms) = s.build(b);
+        let esc = s.escape_u(b);
+        let mut best: Option<(DVec2, Hit)> = None;
+        for j in 0..90 {
+            for i in 0..140 {
+                let ndc = DVec2::new(i as f64 / 70.0 - 1.0, j as f64 / 45.0 - 1.0);
+                if let Some(h) = pick(b.pos, b.ray(ndc), esc, &geoms) {
+                    let score = h.a.abs() + h.b.abs();
+                    if map[h.index] == want && best.as_ref().is_none_or(|(_, o)| score < o.a.abs() + o.b.abs()) {
+                        best = Some((ndc, h));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn dragging_keeps_the_grabbed_point_under_the_cursor() {
+        let mut s = demo_scene();
+        let b = s.cam.basis(1.6);
+        let mut tested = 0;
+        for want in 0..s.panels.len() {
+            let Some((ndc0, hit)) = find(&s, &b, want) else { continue };
+            if hit.a.abs() + hit.b.abs() > 0.6 {
+                continue; // only partly visible
+            }
+            let start = s.panels[want].pos;
+            for off in [DVec2::new(0.03, 0.01), DVec2::new(-0.02, -0.03)] {
+                let ndc1 = ndc0 + off;
+                let esc = s.escape_u(&b);
+                let target = point_at(b.pos, b.ray(ndc1), esc, hit.s);
+                let g = geom(&s.panels[want], &b);
+                s.panels[want].pos = target - g.ax * hit.a - g.ay * hit.b;
+                let (_, map, geoms) = s.build(&b);
+                let h2 = pick(b.pos, b.ray(ndc1), s.escape_u(&b), &geoms).expect("still hit after the move");
+                assert_eq!(map[h2.index], want, "panel {want} lost under the cursor");
+                assert!((h2.a - hit.a).abs() < 1e-6 && (h2.b - hit.b).abs() < 1e-6, "grab point drifted");
+                assert!((h2.s - hit.s).abs() < 1e-6, "path length drifted");
+            }
+            s.panels[want].pos = start;
+            tested += 1;
+        }
+        assert!(tested >= 5, "only {tested} panels could be tested");
+    }
+
+    #[test]
+    fn rays_into_the_hole_are_captured() {
+        let s = demo_scene();
+        let b = s.cam.basis(1.6);
+        let end = march(b.pos, b.ray(DVec2::ZERO), s.escape_u(&b), |_| false);
+        assert!(matches!(end, End::Captured));
+        let end = march(b.pos, b.ray(DVec2::new(0.9, 0.9)), s.escape_u(&b), |_| false);
+        assert!(matches!(end, End::Escaped));
+    }
+
+    /// The shader's tail_angle (Gauss-Legendre on the substituted integral),
+    /// transcribed, against a fine numerical integration of the orbit.
+    fn tail_angle(u: f64, du: f64) -> f64 {
+        let kp = du * du + u * u;
+        let sk = kp.sqrt();
+        let k = kp - u * u * u;
+        let h = 0.5 * u.atan2(-du);
+        let term = |t: f64| {
+            let v = sk * t.sin();
+            sk * t.cos() / (k - v * v + v * v * v).max(1e-20).sqrt()
+        };
+        let a = 0.34785485 * (term(h * 0.13886369) + term(h * 1.86113631));
+        let c = 0.65214515 * (term(h * 0.66001896) + term(h * 1.33998104));
+        (a + c) * h
+    }
+
+    fn reference_tail(mut u: f64, mut du: f64) -> f64 {
+        let f = |u: f64| 1.5 * u * u - u;
+        let mut phi = 0.0;
+        let h = 1e-4;
+        while u > 1e-4 {
+            let (k1u, k1v) = (du, f(u));
+            let (k2u, k2v) = (du + 0.5 * h * k1v, f(u + 0.5 * h * k1u));
+            let (k3u, k3v) = (du + 0.5 * h * k2v, f(u + 0.5 * h * k2u));
+            let (k4u, k4v) = (du + h * k3v, f(u + h * k3u));
+            u += h / 6.0 * (k1u + 2.0 * k2u + 2.0 * k3u + k4u);
+            du += h / 6.0 * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
+            phi += h;
+        }
+        phi + u.atan2(-du)
+    }
+
+    #[test]
+    fn escape_angle_matches_integration() {
+        // (impact parameter b, escape radius) pairs, rays already past periapsis.
+        for (b, r) in [(10.0, 21.0), (15.0, 20.0), (3.0, 15.0), (2.7, 15.0), (6.0, 15.0), (19.0, 20.0)] {
+            let u: f64 = 1.0 / r;
+            let du2 = 1.0 / (b * b) - u * u + u * u * u;
+            if du2 <= 0.0 {
+                continue;
+            }
+            let du = -du2.sqrt();
+            let got = tail_angle(u, du);
+            let want = reference_tail(u, du);
+            let straight = u.atan2(-du);
+            let err = (got - want).abs();
+            println!("b {b:5.1} r {r:4.1}: bending beyond r {:.5}, error {err:.2e}", want - straight);
+            assert!(err < 1.5e-4, "b {b} r {r}: {got} vs {want}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod physics_tests {
+    use super::*;
+
+    #[test]
+    fn panels_left_alone_stay_out_of_the_hole() {
+        let mut s = Scene::new();
+        for i in 0..3 {
+            s.add_panel(Kind::Window, i, [1.0, 0.75], DVec2::new(3.2, 2.4), format!("window {i}"));
+        }
+        for i in 0..12 {
+            s.add_panel(Kind::Tab, i, [1.0, 1.0], DVec2::new(1.6, 0.5), format!("tab {i}"));
+        }
+        s.arrange();
+        let mut min_r = vec![f64::MAX; s.panels.len()];
+        for frame in 0..(60 * 300) {
+            s.update(1.0 / 60.0);
+            for (i, p) in s.panels.iter().enumerate() {
+                if !matches!(p.motion, Motion::Homing { .. }) {
+                    min_r[i] = min_r[i].min(p.pos.length());
+                }
+                if matches!(p.motion, Motion::Falling { .. }) || p.gone {
+                    panic!("{} fell in at frame {frame} (r {:.2}, speed {:.3}, motion {:?})", p.title, p.pos.length(), p.vel.length(), p.motion);
+                }
+            }
+        }
+        for (i, p) in s.panels.iter().enumerate() {
+            println!("{:10} min r {:6.2} now r {:6.2}", p.title, min_r[i], p.pos.length());
+        }
+    }
+}
