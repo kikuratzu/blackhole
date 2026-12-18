@@ -591,12 +591,16 @@ struct App {
 
 impl App {
     fn init(&mut self, el: &ActiveEventLoop) -> Result<Running, String> {
-        use winit::platform::wayland::WindowAttributesExtWayland;
         let attrs = Window::default_attributes()
             .with_title("Black hole")
-            .with_name("blackhole", "blackhole")
             .with_inner_size(LogicalSize::new(1600.0, 1000.0))
             .with_maximized(true);
+        // Wayland app id, so the compositor can tell this window apart.
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attrs.with_name("blackhole", "blackhole")
+        };
         let window = Arc::new(el.create_window(attrs).map_err(|e| format!("could not open a window: {e}"))?);
         dbg_stage("window created");
 
