@@ -1,10 +1,14 @@
-# Builds blackhole.exe on Windows for every push; download it from the
-# run's "Artifacts" section on the Actions tab.
+# Builds blackhole.exe on Windows for every push (download it from the run's
+# "Artifacts" section). Pushing a tag like v0.1.0 also publishes it as a
+# GitHub Release that anyone can download.
 name: Windows build
 
 on:
   push:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -18,3 +22,8 @@ jobs:
         with:
           name: blackhole-windows
           path: target/release/blackhole.exe
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/blackhole.exe
+          generate_release_notes: true

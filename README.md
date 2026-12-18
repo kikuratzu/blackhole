@@ -6,8 +6,10 @@ drop them through the event horizon. Light from everything is bent by the hole.
 
 ## Run
 
-**Windows:** download `blackhole.exe` from the latest run on the
-[Actions tab](../../actions) (under *Artifacts*), unzip and double-click it.
+**Windows:** download `blackhole.exe` from the
+[latest release](https://github.com/kikuratzu/blackhole/releases/latest)
+and double-click it. Windows SmartScreen may warn about an unknown app:
+click *More info* → *Run anyway*.
 
 **From source (Linux or Windows):** install Rust from <https://rustup.rs>, then
 
