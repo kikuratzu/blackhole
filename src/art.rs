@@ -39,8 +39,20 @@ impl Fonts {
                 bold_paths.push(p);
             }
         }
+        // Windows has no fontconfig: use its own UI fonts.
+        let win_fonts = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts");
+        if cfg!(windows) {
+            regular_paths.push(win_fonts.join("segoeui.ttf"));
+            bold_paths.push(win_fonts.join("seguisb.ttf"));
+            bold_paths.push(win_fonts.join("segoeuib.ttf"));
+        }
         // Wider coverage for symbols and non-Latin titles.
         let mut fallbacks: Vec<PathBuf> = Vec::new();
+        if cfg!(windows) {
+            for f in ["arial.ttf", "seguisym.ttf", "seguiemj.ttf", "msyh.ttc", "YuGothM.ttc", "malgun.ttf"] {
+                fallbacks.push(win_fonts.join(f));
+            }
+        }
         for pat in ["DejaVu Sans", "Noto Sans CJK JP", "Noto Sans Symbols2", "Noto Sans Symbols"] {
             if let Some(p) = fc_match(pat) {
                 fallbacks.push(p);

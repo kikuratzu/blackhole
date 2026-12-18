@@ -1,0 +1,20 @@
+# Builds blackhole.exe on Windows for every push; download it from the
+# run's "Artifacts" section on the Actions tab.
+name: Windows build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --bin blackhole
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blackhole-windows
+          path: target/release/blackhole.exe

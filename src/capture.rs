@@ -1,15 +1,25 @@
-//! Finds what is open on this computer: screenshots of open windows (via the
-//! niri compositor's IPC) and the open Firefox tabs (from Firefox's session
+//! Finds what is open on this computer: screenshots of open windows (on
+//! Linux via the niri compositor's IPC, on Windows via the Win32 API) and the open Firefox tabs (from Firefox's session
 //! file). Nothing leaves the machine; temporary screenshots are deleted as
 //! soon as they are read, and the clipboard, which niri overwrites with
 //! every screenshot, is put back afterwards.
 
 use image::RgbaImage;
 use serde_json::Value;
-use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::time::SystemTime;
+#[cfg(not(windows))]
+use std::io::{Read, Write};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(not(windows))]
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+#[path = "capture_win.rs"]
+mod win;
+#[cfg(windows)]
+pub use win::capture_windows;
 
 pub struct Shot {
     pub app_id: String,
@@ -24,6 +34,7 @@ pub struct Tab {
     pub last_accessed: i64,
 }
 
+#[cfg(not(windows))]
 /// Runs a command, capturing stdout, killing it after `timeout`.
 /// Returns (exited successfully, stdout).
 fn run(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
@@ -57,6 +68,7 @@ fn run(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
 
 // ---------------------------------------------------------------- clipboard
 
+#[cfg(not(windows))]
 enum Clipboard {
     /// wl-clipboard is missing or not responding: leave the clipboard alone.
     Unavailable,
@@ -64,6 +76,7 @@ enum Clipboard {
     Saved { mime: String, data: Vec<u8> },
 }
 
+#[cfg(not(windows))]
 fn save_clipboard() -> Clipboard {
     let Some((ok, types)) = run(Command::new("wl-paste").arg("--list-types"), Duration::from_secs(2)) else {
         return Clipboard::Unavailable;
@@ -91,6 +104,7 @@ fn save_clipboard() -> Clipboard {
     }
 }
 
+#[cfg(not(windows))]
 fn restore_clipboard(saved: Clipboard) {
     let quiet = |c: &mut Command| {
         c.stdout(Stdio::null()).stderr(Stdio::null());
@@ -121,6 +135,7 @@ fn restore_clipboard(saved: Clipboard) {
 
 // ---------------------------------------------------------------- windows
 
+#[cfg(not(windows))]
 struct WinInfo {
     id: u64,
     app_id: String,
@@ -128,6 +143,7 @@ struct WinInfo {
     focus: f64,
 }
 
+#[cfg(not(windows))]
 fn list_windows(exclude_pid: u32) -> Result<Vec<WinInfo>, String> {
     let (ok, out) = run(Command::new("niri").args(["msg", "-j", "windows"]), Duration::from_secs(3))
         .ok_or("window capture needs the niri compositor (niri msg was not found)")?;
@@ -154,11 +170,13 @@ fn list_windows(exclude_pid: u32) -> Result<Vec<WinInfo>, String> {
     Ok(wins)
 }
 
+#[cfg(not(windows))]
 fn private_dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join(format!("blackhole-capture-{}", std::process::id()))
 }
 
+#[cfg(not(windows))]
 /// Screenshots up to `max` windows, most recently focused first, calling
 /// `each` as every one arrives. Returns how many were captured.
 pub fn capture_windows(exclude_pid: u32, max: usize, mut each: impl FnMut(Shot)) -> Result<usize, String> {
@@ -223,19 +241,26 @@ pub fn capture_windows(exclude_pid: u32, max: usize, mut each: impl FnMut(Shot))
 // ---------------------------------------------------------------- Firefox tabs
 
 fn session_files() -> Vec<(SystemTime, PathBuf)> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
-    };
-    let roots = [
-        ".mozilla/firefox",
-        ".config/mozilla/firefox",
-        "snap/firefox/common/.mozilla/firefox",
-        ".var/app/org.mozilla.firefox/.mozilla/firefox",
-        ".librewolf",
-    ];
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for r in [
+            ".mozilla/firefox",
+            ".config/mozilla/firefox",
+            "snap/firefox/common/.mozilla/firefox",
+            ".var/app/org.mozilla.firefox/.mozilla/firefox",
+            ".librewolf",
+        ] {
+            roots.push(home.join(r));
+        }
+    }
+    // Windows: %APPDATA%\Mozilla\Firefox\Profiles\<profile>\...
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        roots.push(appdata.join("Mozilla").join("Firefox").join("Profiles"));
+        roots.push(appdata.join("librewolf").join("Profiles"));
+    }
     let mut found = Vec::new();
     for root in roots {
-        let Ok(entries) = std::fs::read_dir(home.join(root)) else { continue };
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
         for e in entries.flatten() {
             for rel in ["sessionstore-backups/recovery.jsonlz4", "sessionstore.jsonlz4"] {
                 let p = e.path().join(rel);

@@ -1,3 +1,6 @@
+// The release .exe on Windows opens no console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Interactive, animated Schwarzschild black hole.
 //!
 //! Light is ray traced on the GPU along real curved paths. Open windows on
