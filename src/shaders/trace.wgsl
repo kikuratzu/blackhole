@@ -251,13 +251,15 @@ fn jet_width(y: f32) -> f32 {
     return 0.32 + 0.045 * y + 0.26 * sqrt(y);
 }
 
-// Error function, absolute error below 2e-4 (Winitzki's approximation),
-// accurate for tiny arguments too.
+// Error function, absolute error below 5e-4 (Abramowitz & Stegun 7.1.27:
+// one reciprocal, no exp or sqrt), linear for tiny arguments, where the
+// formula would cancel.
 fn erf_approx(x: f32) -> f32 {
-    let x2 = x * x;
-    let t = x2 * (1.2732395 + 0.147 * x2) / (1.0 + 0.147 * x2);
-    let m = select(1.0 - exp(-t), t * (1.0 - 0.5 * t), t < 1e-3);
-    return sign(x) * sqrt(max(m, 0.0));
+    let a = abs(x);
+    let p = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)));
+    let p2 = p * p;
+    let e = select(1.0 - 1.0 / (p2 * p2), 1.1283792 * a, a < 0.01);
+    return select(e, -e, x < 0.0);
 }
 
 // Integral over x in [x0, x1] of exp(-(k x)^2), for k >= 0.
@@ -548,9 +550,9 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
         // sin(theta) < 2.1 u + 0.2 |cos(theta)| (theta from the axis):
         // along the step |cos(theta)| (= |fy|) exceeds its larger end value
         // by at most h^2 / 8, and u its larger end value little (a 5% margin,
-        // which also covers the chord's sagitta).
+        // which also covers the chord's sagitta). The jets start at |y| = 1.4.
         let f_max = min(max(abs(fy), abs(fyn)) + 0.125 * h * h, 1.0);
-        if (JETS && sqrt(1.0 - f_max * f_max) < 2.2 * max(u, un) + 0.2 * f_max) {
+        if (JETS && sqrt(1.0 - f_max * f_max) < 2.2 * max(u, un) + 0.2 * f_max && f_max > 1.3 * min(u, un)) {
             let jl = jet_piece(pos, seg, select(1.0, best_t, best_i >= 0 && !see_through), path);
             var wj = trans;
             if (jl.w > tc) {
