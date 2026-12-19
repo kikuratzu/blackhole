@@ -50,6 +50,12 @@ Window capture works on Windows and on Linux with the niri compositor; on
 other systems the demo panels are shown. Firefox tabs are read from Firefox's
 session file. Nothing leaves your computer.
 
+The panels follow your desktop: a window or tab you open grows in among the
+others, one you close fades away, and a new title is drawn in. On niri every
+screenshot passes through the clipboard (which is put back straight after), so
+there a window's picture is taken when it opens; press **C** for fresh
+pictures of everything. On Windows the pictures refresh on their own.
+
 ## Controls
 
 Press **H** in the app for the full list.
@@ -64,7 +70,7 @@ Press **H** in the app for the full list.
 | Scroll | zoom |
 | Space, + / - | pause, speed up / slow down time |
 | S, O, R | drop everything, put everything in orbit, reset |
-| C | capture windows and tabs again |
+| C | capture again: fresh pictures of all windows and tabs |
 | M | switch black hole / quasar |
 | L | cinema mode: widescreen bars, slow camera moves |
 | F, H, Esc | fullscreen, help, quit |

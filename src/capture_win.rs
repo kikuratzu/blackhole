@@ -2,7 +2,7 @@
 //! top-level window, front to back, drawn into memory with PrintWindow.
 //! Nothing is written to disk and the clipboard is not touched.
 
-use super::Shot;
+use super::WinInfo;
 use image::RgbaImage;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -25,12 +25,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// PrintWindow flag: also capture content drawn with DirectX (Windows 8.1+).
 const PW_RENDERFULLCONTENT: u32 = 2;
-
-struct Win {
-    hwnd: HWND,
-    app_id: String,
-    title: String,
-}
 
 fn wide_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -77,7 +71,7 @@ fn exe_name(pid: u32) -> String {
 }
 
 /// Top-level windows a person would call "open", front to back.
-fn list_windows(exclude_pid: u32) -> Vec<Win> {
+pub fn list_windows(exclude_pid: u32) -> Vec<WinInfo> {
     let mut all: Vec<HWND> = Vec::new();
     unsafe {
         EnumWindows(Some(collect), &mut all as *mut Vec<HWND> as LPARAM);
@@ -119,7 +113,7 @@ fn list_windows(exclude_pid: u32) -> Vec<Win> {
             if r.right - r.left < 120 || r.bottom - r.top < 80 {
                 continue;
             }
-            out.push(Win { hwnd, app_id: exe_name(pid), title: wide_to_string(&title) });
+            out.push(WinInfo { id: hwnd as usize as u64, app_id: exe_name(pid), title: wide_to_string(&title) });
         }
     }
     out
@@ -187,20 +181,13 @@ fn grab(hwnd: HWND) -> Option<RgbaImage> {
     }
 }
 
-/// Screenshots up to `max` windows, front to back, calling `each` as every
-/// one arrives. Returns how many were captured.
-pub fn capture_windows(exclude_pid: u32, max: usize, mut each: impl FnMut(Shot)) -> Result<usize, String> {
-    let mut count = 0;
-    for w in list_windows(exclude_pid) {
-        if count >= max {
-            break;
-        }
-        if let Some(image) = grab(w.hwnd) {
-            count += 1;
-            each(Shot { id: w.hwnd as usize as u64, app_id: w.app_id, title: w.title, image });
-        }
+/// Draws one window (by its HWND) into memory; None if it would not draw.
+pub fn grab_window(id: u64) -> Option<RgbaImage> {
+    let hwnd = id as usize as HWND;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return None;
     }
-    Ok(count)
+    grab(hwnd)
 }
 
 fn live(id: u64) -> Result<HWND, String> {

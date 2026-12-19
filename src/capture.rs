@@ -12,24 +12,37 @@ use std::time::SystemTime;
 use std::io::{Read, Write};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
+use std::time::Duration;
 #[cfg(not(windows))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[cfg(windows)]
 #[path = "capture_win.rs"]
 mod win;
 #[cfg(windows)]
-pub use win::{capture_windows, close_window, focus_window};
+pub use win::{close_window, focus_window};
 
-pub struct Shot {
+/// An open window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WinInfo {
     /// niri's window id, or the HWND on Windows.
     pub id: u64,
     pub app_id: String,
     pub title: String,
-    pub image: RgbaImage,
 }
 
+impl WinInfo {
+    /// The name it goes by: its title, or its app when it has none.
+    pub fn name(&self) -> String {
+        if self.title.trim().is_empty() { self.app_id.clone() } else { self.title.clone() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Tab {
+    /// The Firefox extension's tab id; None for tabs read from the session
+    /// file, which cannot be switched to or closed.
+    pub id: Option<u64>,
     pub title: String,
     pub domain: String,
     pub pinned: bool,
@@ -137,16 +150,76 @@ fn restore_clipboard(saved: Clipboard) {
 
 // ---------------------------------------------------------------- windows
 
-#[cfg(not(windows))]
-struct WinInfo {
-    id: u64,
-    app_id: String,
-    title: String,
-    focus: f64,
+/// Taking a screenshot has no side effects here. On niri every screenshot
+/// also lands in the clipboard (which is put back afterwards), so there
+/// windows are only captured when they are new or when asked to.
+pub const QUIET_SCREENSHOTS: bool = cfg!(windows);
+
+/// Screenshots up to `max` windows, most recently used first, calling
+/// `each` as every one arrives. Returns how many were captured.
+pub fn capture_windows(exclude_pid: u32, max: usize, mut each: impl FnMut(WinInfo, RgbaImage)) -> Result<usize, String> {
+    let mut wins = list_windows(exclude_pid)?;
+    wins.truncate(max);
+    let mut count = 0;
+    screenshot_windows(wins, |w, img| {
+        if let Some(img) = img {
+            count += 1;
+            each(w, img);
+        }
+    })?;
+    Ok(count)
+}
+
+#[cfg(windows)]
+pub fn list_windows(exclude_pid: u32) -> Result<Vec<WinInfo>, String> {
+    Ok(win::list_windows(exclude_pid))
+}
+
+#[cfg(windows)]
+/// Screenshots the given windows, calling `each` with every one (None if
+/// it could not be captured).
+pub fn screenshot_windows(wins: Vec<WinInfo>, mut each: impl FnMut(WinInfo, Option<RgbaImage>)) -> Result<(), String> {
+    for w in wins {
+        let img = win::grab_window(w.id);
+        each(w, img);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+/// Calls `send` with the open windows, front to back, whenever they change,
+/// until it returns false.
+pub fn watch_windows(exclude_pid: u32, mut send: impl FnMut(Vec<WinInfo>) -> bool) -> Result<(), String> {
+    let mut last: Option<Vec<WinInfo>> = None;
+    loop {
+        let wins = win::list_windows(exclude_pid);
+        if last.as_ref() != Some(&wins) {
+            if !send(wins.clone()) {
+                return Ok(());
+            }
+            last = Some(wins);
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+    }
 }
 
 #[cfg(not(windows))]
-fn list_windows(exclude_pid: u32) -> Result<Vec<WinInfo>, String> {
+fn focus_time(w: &Value) -> Option<f64> {
+    let t = w.get("focus_timestamp").filter(|t| !t.is_null())?;
+    Some(t["secs"].as_f64().unwrap_or(0.0) + t["nanos"].as_f64().unwrap_or(0.0) * 1e-9)
+}
+
+#[cfg(not(windows))]
+fn parse_window(w: &Value) -> Option<WinInfo> {
+    Some(WinInfo {
+        id: w["id"].as_u64()?,
+        app_id: w["app_id"].as_str().unwrap_or("").to_string(),
+        title: w["title"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+#[cfg(not(windows))]
+pub fn list_windows(exclude_pid: u32) -> Result<Vec<WinInfo>, String> {
     let (ok, out) = run(Command::new("niri").args(["msg", "-j", "windows"]), Duration::from_secs(3))
         .ok_or("window capture needs the niri compositor (niri msg was not found)")?;
     if !ok {
@@ -155,21 +228,124 @@ fn list_windows(exclude_pid: u32) -> Result<Vec<WinInfo>, String> {
     let v: Value = serde_json::from_slice(&out).map_err(|e| format!("unexpected niri output: {e}"))?;
     let mut wins = Vec::new();
     for w in v.as_array().ok_or("unexpected niri output")? {
-        let Some(id) = w["id"].as_u64() else { continue };
         if w["pid"].as_u64() == Some(exclude_pid as u64) {
             continue;
         }
-        let focus = w["focus_timestamp"]["secs"].as_f64().unwrap_or(0.0)
-            + w["focus_timestamp"]["nanos"].as_f64().unwrap_or(0.0) * 1e-9;
-        wins.push(WinInfo {
-            id,
-            app_id: w["app_id"].as_str().unwrap_or("").to_string(),
-            title: w["title"].as_str().unwrap_or("").to_string(),
-            focus,
-        });
+        if let Some(info) = parse_window(w) {
+            wins.push((info, focus_time(w).unwrap_or(0.0)));
+        }
     }
-    wins.sort_by(|a, b| b.focus.total_cmp(&a.focus));
-    Ok(wins)
+    wins.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Ok(wins.into_iter().map(|w| w.0).collect())
+}
+
+#[cfg(not(windows))]
+/// The open windows as niri's event stream tells of them.
+#[derive(Default)]
+pub struct NiriWindows {
+    /// Every window with the time it last had the focus.
+    wins: std::collections::HashMap<u64, (WinInfo, f64)>,
+    last: Vec<WinInfo>,
+}
+
+#[cfg(not(windows))]
+impl NiriWindows {
+    fn put(&mut self, w: &Value, exclude_pid: u32) {
+        let Some(info) = parse_window(w) else { return };
+        if w["pid"].as_u64() == Some(exclude_pid as u64) {
+            self.wins.remove(&info.id);
+            return;
+        }
+        let focus = focus_time(w).or_else(|| self.wins.get(&info.id).map(|e| e.1)).unwrap_or(0.0);
+        self.wins.insert(info.id, (info, focus));
+    }
+
+    /// Applies one line of `niri msg -j event-stream`. True if the windows
+    /// changed: opened, closed, retitled or used in a different order.
+    pub fn apply(&mut self, line: &str, exclude_pid: u32) -> bool {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return false };
+        if let Some(e) = v.get("WindowsChanged") {
+            self.wins.clear();
+            for w in e["windows"].as_array().into_iter().flatten() {
+                self.put(w, exclude_pid);
+            }
+        } else if let Some(e) = v.get("WindowOpenedOrChanged") {
+            self.put(&e["window"], exclude_pid);
+        } else if let Some(e) = v.get("WindowClosed") {
+            if let Some(id) = e["id"].as_u64() {
+                self.wins.remove(&id);
+            }
+        } else if let Some(e) = v.get("WindowFocusChanged") {
+            if let Some(id) = e["id"].as_u64() {
+                let newest = self.wins.values().map(|w| w.1).fold(0.0, f64::max);
+                if let Some(w) = self.wins.get_mut(&id) {
+                    w.1 = w.1.max(newest + 1e-6);
+                }
+            }
+        } else if let Some(e) = v.get("WindowFocusTimestampChanged") {
+            if let (Some(id), Some(t)) = (e["id"].as_u64(), focus_time(e)) {
+                if let Some(w) = self.wins.get_mut(&id) {
+                    w.1 = t;
+                }
+            }
+        } else {
+            return false;
+        }
+        let mut now: Vec<&(WinInfo, f64)> = self.wins.values().collect();
+        now.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.id.cmp(&a.0.id)));
+        let now: Vec<WinInfo> = now.into_iter().map(|w| w.0.clone()).collect();
+        if now == self.last {
+            return false;
+        }
+        self.last = now;
+        true
+    }
+
+    /// The open windows, most recently used first.
+    pub fn windows(&self) -> &[WinInfo] {
+        &self.last
+    }
+}
+
+#[cfg(not(windows))]
+/// Follows niri's event stream and calls `send` with the open windows, most
+/// recently used first, whenever they change, until it returns false.
+pub fn watch_windows(exclude_pid: u32, mut send: impl FnMut(Vec<WinInfo>) -> bool) -> Result<(), String> {
+    use std::io::BufRead;
+    let mut empty_runs = 0;
+    loop {
+        let mut child = Command::new("niri")
+            .args(["msg", "-j", "event-stream"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot follow niri: {e}"))?;
+        let stdout = child.stdout.take().ok_or("cannot follow niri")?;
+        let mut state = NiriWindows::default();
+        let mut got_any = false;
+        let mut stop = false;
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            got_any = true;
+            if state.apply(&line, exclude_pid) && !send(state.windows().to_vec()) {
+                stop = true;
+                break;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if stop {
+            return Ok(());
+        }
+        // The stream ended (niri restarted?): follow it again, unless it
+        // never worked.
+        empty_runs = if got_any { 0 } else { empty_runs + 1 };
+        if empty_runs >= 3 {
+            return Err("niri's event stream is not available".into());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 #[cfg(not(windows))]
@@ -202,13 +378,49 @@ fn private_dir() -> PathBuf {
 }
 
 #[cfg(not(windows))]
-/// Screenshots up to `max` windows, most recently focused first, calling
-/// `each` as every one arrives. Returns how many were captured.
-pub fn capture_windows(exclude_pid: u32, max: usize, mut each: impl FnMut(Shot)) -> Result<usize, String> {
-    let mut wins = list_windows(exclude_pid)?;
-    wins.truncate(max);
+fn screenshot_one(dir: &std::path::Path, id: u64) -> Option<RgbaImage> {
+    let path = dir.join(format!("w{id}.png"));
+    let _ = std::fs::remove_file(&path);
+    let id = id.to_string();
+    let path_s = path.to_string_lossy().to_string();
+    let _ = run(
+        Command::new("niri").args([
+            "msg",
+            "action",
+            "screenshot-window",
+            "--id",
+            &id,
+            "--write-to-disk",
+            "true",
+            "--path",
+            &path_s,
+        ]),
+        Duration::from_secs(3),
+    );
+    // niri writes the file asynchronously; wait until it decodes.
+    let start = Instant::now();
+    let img = loop {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
+                break Some(img.to_rgba8());
+            }
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let _ = std::fs::remove_file(&path);
+    img
+}
+
+#[cfg(not(windows))]
+/// Screenshots the given windows, calling `each` with every one (None if
+/// it could not be captured). The clipboard is saved once before and put
+/// back once after, however many there are.
+pub fn screenshot_windows(wins: Vec<WinInfo>, mut each: impl FnMut(WinInfo, Option<RgbaImage>)) -> Result<(), String> {
     if wins.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let dir = private_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -217,50 +429,14 @@ pub fn capture_windows(exclude_pid: u32, max: usize, mut each: impl FnMut(Shot))
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-
     let clipboard = save_clipboard();
-    let mut count = 0;
     for w in wins {
-        let path = dir.join(format!("w{}.png", w.id));
-        let _ = std::fs::remove_file(&path);
-        let id = w.id.to_string();
-        let path_s = path.to_string_lossy().to_string();
-        let _ = run(
-            Command::new("niri").args([
-                "msg",
-                "action",
-                "screenshot-window",
-                "--id",
-                &id,
-                "--write-to-disk",
-                "true",
-                "--path",
-                &path_s,
-            ]),
-            Duration::from_secs(3),
-        );
-        // niri writes the file asynchronously; wait until it decodes.
-        let start = Instant::now();
-        let img = loop {
-            if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
-                    break Some(img.to_rgba8());
-                }
-            }
-            if start.elapsed() > Duration::from_secs(2) {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        };
-        let _ = std::fs::remove_file(&path);
-        if let Some(image) = img {
-            count += 1;
-            each(Shot { id: w.id, app_id: w.app_id, title: w.title, image });
-        }
+        let img = screenshot_one(&dir, w.id);
+        each(w, img);
     }
     restore_clipboard(clipboard);
     let _ = std::fs::remove_dir(&dir);
-    Ok(count)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Firefox tabs
@@ -301,7 +477,8 @@ fn session_files() -> Vec<(SystemTime, PathBuf)> {
     found
 }
 
-fn domain_of(url: &str) -> String {
+/// The site a URL is on, without `www.`.
+pub fn domain_of(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return String::new();
     };
@@ -335,6 +512,7 @@ fn parse_session(bytes: &[u8]) -> Result<Vec<Tab>, String> {
             let url = e["url"].as_str().unwrap_or("");
             let title = e["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(url);
             tabs.push(Tab {
+                id: None,
                 title: title.to_string(),
                 domain: domain_of(url),
                 pinned: tab["pinned"].as_bool().unwrap_or(false),
@@ -345,9 +523,16 @@ fn parse_session(bytes: &[u8]) -> Result<Vec<Tab>, String> {
     Ok(tabs)
 }
 
-/// The open Firefox tabs, most recently used first, at most `max` of them,
-/// plus the total number open.
-pub fn firefox_tabs(max: usize) -> Result<(Vec<Tab>, usize), String> {
+/// The newest Firefox session file and when it was written: it changes
+/// whenever Firefox saves its session (about every 15 seconds while tabs
+/// change).
+pub fn session_stamp() -> Option<(SystemTime, PathBuf)> {
+    session_files().into_iter().next()
+}
+
+/// All open Firefox tabs (from the newest readable session file), most
+/// recently used first.
+pub fn firefox_tabs_all() -> Result<Vec<Tab>, String> {
     let files = session_files();
     if files.is_empty() {
         return Err("no Firefox session found".into());
@@ -356,13 +541,84 @@ pub fn firefox_tabs(max: usize) -> Result<(Vec<Tab>, usize), String> {
     for (_, path) in files {
         match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| parse_session(&b)) {
             Ok(mut tabs) => {
-                let total = tabs.len();
                 tabs.sort_by(|a, b| b.last_accessed.cmp(&a.last_accessed));
-                tabs.truncate(max);
-                return Ok((tabs, total));
+                return Ok(tabs);
             }
             Err(e) => last_err = e,
         }
     }
     Err(last_err)
+}
+
+/// The open Firefox tabs, most recently used first, at most `max` of them,
+/// plus the total number open.
+pub fn firefox_tabs(max: usize) -> Result<(Vec<Tab>, usize), String> {
+    let mut tabs = firefox_tabs_all()?;
+    let total = tabs.len();
+    tabs.truncate(max);
+    Ok((tabs, total))
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    fn win(id: u64, title: &str, pid: u32, focus: Option<u64>) -> String {
+        let ts = match focus {
+            Some(s) => format!(r#"{{"secs":{s},"nanos":0}}"#),
+            None => "null".into(),
+        };
+        format!(r#"{{"id":{id},"title":"{title}","app_id":"app{id}","pid":{pid},"workspace_id":1,"is_focused":false,"focus_timestamp":{ts}}}"#)
+    }
+
+    fn ids(n: &NiriWindows) -> Vec<u64> {
+        n.windows().iter().map(|w| w.id).collect()
+    }
+
+    #[test]
+    fn niri_events_keep_the_open_windows_in_order() {
+        let mut n = NiriWindows::default();
+        let me = 999;
+        let all = format!(
+            r#"{{"WindowsChanged":{{"windows":[{},{},{}]}}}}"#,
+            win(1, "one", 10, Some(100)),
+            win(2, "two", 11, Some(300)),
+            win(3, "us", me, Some(400))
+        );
+        assert!(n.apply(&all, me));
+        assert_eq!(ids(&n), vec![2, 1], "most recent first, our own window left out");
+
+        // Unrelated events change nothing.
+        assert!(!n.apply(r#"{"KeyboardLayoutsChanged":{"keyboard_layouts":{"names":[],"current_idx":0}}}"#, me));
+        assert!(!n.apply("not json", me));
+
+        // A new window, then focus moving to an old one.
+        assert!(n.apply(&format!(r#"{{"WindowOpenedOrChanged":{{"window":{}}}}}"#, win(5, "five", 12, Some(500))), me));
+        assert_eq!(ids(&n), vec![5, 2, 1]);
+        assert!(n.apply(r#"{"WindowFocusChanged":{"id":1}}"#, me));
+        assert_eq!(ids(&n), vec![1, 5, 2]);
+
+        // A new title is a change; the same window again is not.
+        assert!(n.apply(&format!(r#"{{"WindowOpenedOrChanged":{{"window":{}}}}}"#, win(2, "two!", 11, Some(300))), me));
+        assert_eq!(n.windows().iter().find(|w| w.id == 2).unwrap().title, "two!");
+        assert!(!n.apply(&format!(r#"{{"WindowOpenedOrChanged":{{"window":{}}}}}"#, win(2, "two!", 11, Some(300))), me));
+
+        assert!(n.apply(r#"{"WindowClosed":{"id":5}}"#, me));
+        assert_eq!(ids(&n), vec![1, 2]);
+        assert!(n.apply(r#"{"WindowFocusTimestampChanged":{"id":2,"focus_timestamp":{"secs":9000,"nanos":0}}}"#, me));
+        assert_eq!(ids(&n), vec![2, 1]);
+    }
+
+    /// Prints what niri reports for a few seconds (needs niri):
+    /// cargo test --release -- --ignored --nocapture follow_niri_live
+    #[test]
+    #[ignore]
+    fn follow_niri_live() {
+        let start = Instant::now();
+        let r = watch_windows(std::process::id(), |wins| {
+            println!("{} windows: {:?}", wins.len(), wins.iter().map(|w| (w.id, &w.app_id)).collect::<Vec<_>>());
+            start.elapsed() < Duration::from_secs(3)
+        });
+        println!("ended: {r:?}");
+    }
 }

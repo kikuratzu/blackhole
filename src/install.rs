@@ -12,6 +12,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+#[cfg(not(windows))]
 fn home() -> Result<PathBuf, String> {
     env_path("HOME").or_else(|| env_path("USERPROFILE")).ok_or_else(|| "cannot find your home folder".into())
 }

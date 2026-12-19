@@ -10,19 +10,18 @@
 mod art;
 mod assets;
 mod capture;
+mod content;
 mod desktop;
 mod install;
 mod render;
 mod scene;
 
 use art::Fonts;
-use assets::MipLevel;
 use glam::{DVec2, DVec3};
 use render::{Globals, Renderer};
-use scene::{Kind, Motion, Scene, Source};
+use scene::{Motion, Scene};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -88,31 +87,37 @@ fn usage() -> ! {
     std::process::exit(0)
 }
 
+impl Default for Args {
+    fn default() -> Args {
+        Args {
+            demo: false,
+            empty: false,
+            windows: true,
+            tabs: true,
+            max_windows: 10,
+            max_tabs: 20,
+            shot: None,
+            bench: None,
+            size: (1920, 1200),
+            scale: None,
+            time: 40.0,
+            yaw: None,
+            pitch: None,
+            dist: None,
+            hud: false,
+            steps: None,
+            drop: None,
+            simulate: 0.0,
+            quasar: false,
+            switch: false,
+            cinema: false,
+            close_on_drop: false,
+        }
+    }
+}
+
 fn parse_args() -> Args {
-    let mut a = Args {
-        demo: false,
-        empty: false,
-        windows: true,
-        tabs: true,
-        max_windows: 10,
-        max_tabs: 20,
-        shot: None,
-        bench: None,
-        size: (1920, 1200),
-        scale: None,
-        time: 40.0,
-        yaw: None,
-        pitch: None,
-        dist: None,
-        hud: false,
-        steps: None,
-        drop: None,
-        simulate: 0.0,
-        quasar: false,
-        switch: false,
-        cinema: false,
-        close_on_drop: false,
-    };
+    let mut a = Args::default();
     let mut real = false;
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -309,127 +314,6 @@ fn letterbox_bar(full: (u32, u32), amount: f32) -> f64 {
     (0.5 * (h - w / CINEMA_ASPECT)).max(0.0) * ease
 }
 
-// ---------------------------------------------------------------- content
-
-struct Prepared {
-    kind: Kind,
-    source: Source,
-    title: String,
-    width: u32,
-    height: u32,
-    levels: Vec<MipLevel>,
-}
-
-enum Incoming {
-    Status(String),
-    Done { panels: Vec<Prepared>, note: String },
-}
-
-fn prepare(kind: Kind, source: Source, title: String, img: image::RgbaImage) -> Prepared {
-    let (width, height) = img.dimensions();
-    Prepared { kind, source, title, width, height, levels: assets::mips_rgba8_srgb(width, height, img.into_raw()) }
-}
-
-/// Gathers the panels: real windows and tabs, or demo ones.
-fn load_content(fonts: &Fonts, a: &Args, status: &mut dyn FnMut(String)) -> (Vec<Prepared>, String) {
-    let mut panels = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-    if a.empty {
-        return (panels, "no panels".into());
-    }
-    let demo = |panels: &mut Vec<Prepared>| {
-        for (app, title, img) in art::demo_windows(fonts) {
-            let framed = art::window_panel(fonts, &img, &app, &title);
-            panels.push(prepare(Kind::Window, Source::Static, title, framed));
-        }
-        for (title, domain) in art::demo_tabs() {
-            panels.push(prepare(Kind::Tab, Source::Static, title.clone(), art::tab_card(fonts, &title, &domain, false)));
-        }
-    };
-    if a.demo {
-        demo(&mut panels);
-        return (panels, "demo windows and tabs".into());
-    }
-    if a.windows && a.max_windows > 0 {
-        status("Capturing open windows…".into());
-        let mut wins = Vec::new();
-        match capture::capture_windows(std::process::id(), a.max_windows, |shot| {
-            let framed = art::window_panel(fonts, &shot.image, &shot.app_id, &shot.title);
-            let title = if shot.title.is_empty() { shot.app_id.clone() } else { shot.title.clone() };
-            wins.push(prepare(Kind::Window, Source::Window(shot.id), title, framed));
-        }) {
-            Ok(n) => notes.push(format!("{n} window{}", if n == 1 { "" } else { "s" })),
-            Err(e) => notes.push(e),
-        }
-        panels.extend(wins);
-    }
-    if a.tabs && a.max_tabs > 0 {
-        status("Reading Firefox tabs…".into());
-        match capture::firefox_tabs(a.max_tabs) {
-            Ok((tabs, total)) => {
-                let n = tabs.len();
-                for t in tabs {
-                    let card = art::tab_card(fonts, &t.title, &t.domain, t.pinned);
-                    panels.push(prepare(Kind::Tab, Source::Static, t.title, card));
-                }
-                notes.push(if total > n { format!("{n} of {total} Firefox tabs") } else { format!("{n} Firefox tabs") });
-            }
-            Err(e) => notes.push(e),
-        }
-    }
-    if panels.is_empty() {
-        demo(&mut panels);
-        notes.push("nothing captured, so showing demo panels".into());
-    }
-    (panels, notes.join(" · "))
-}
-
-fn spawn_loader(fonts: Arc<Fonts>, a: Args) -> Receiver<Incoming> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let tx2 = tx.clone();
-        let (panels, note) = load_content(&fonts, &a, &mut |s| {
-            let _ = tx2.send(Incoming::Status(s));
-        });
-        let _ = tx.send(Incoming::Done { panels, note });
-    });
-    rx
-}
-
-/// Uploads prepared panels and puts them in the scene (replacing any).
-fn install_panels(renderer: &Renderer, scene: &mut Scene, panels: Vec<Prepared>) {
-    scene.clear_panels();
-    let (mut wl, mut cl) = (0u32, 0u32);
-    for p in panels {
-        if scene.panels.len() >= scene::MAX_PANELS {
-            break;
-        }
-        match p.kind {
-            Kind::Window if wl < render::WIN_LAYERS => {
-                renderer.upload_panel(true, wl, &p.levels);
-                let t = art::WIN_TEX as f32;
-                let world = 6.4 / art::WIN_TEX as f64;
-                scene.add_panel(
-                    Kind::Window,
-                    p.source,
-                    wl,
-                    [p.width as f32 / t, p.height as f32 / t],
-                    DVec2::new(p.width as f64, p.height as f64) * world * 0.5,
-                    p.title,
-                );
-                wl += 1;
-            }
-            Kind::Tab if cl < render::CARD_LAYERS => {
-                renderer.upload_panel(false, cl, &p.levels);
-                scene.add_panel(Kind::Tab, p.source, cl, [1.0, 1.0], DVec2::new(1.6, 0.5), p.title);
-                cl += 1;
-            }
-            _ => {}
-        }
-    }
-    scene.arrange();
-}
-
 fn window_icon() -> Option<winit::window::Icon> {
     let img = image::load_from_memory_with_format(install::ICON_PNG, image::ImageFormat::Png).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
@@ -495,7 +379,7 @@ const KEYS: [(&str, &str); 18] = [
     ("S", "let go of everything (it falls in)"),
     ("O", "put everything in orbit"),
     ("R", "reset the layout, bring lost ones back"),
-    ("C", "capture windows and tabs again"),
+    ("C", "capture again: fresh pictures of everything"),
     ("X", "what you throw in is closed for real (on/off)"),
     ("M", "switch black hole / quasar"),
     ("D  ·  B  ·  A", "Doppler beaming · bloom · auto-orbit"),
@@ -650,7 +534,7 @@ struct Running {
     renderer: Renderer,
     scene: Scene,
     look: Look,
-    loader: Option<Receiver<Incoming>>,
+    live: content::Live,
     hud: Hud,
     input: Input,
     quality: Quality,
@@ -745,7 +629,7 @@ impl App {
         let mut scene = Scene::new();
         scene.set_quasar_now(self.args.quasar);
         scene.close_on_drop = self.args.close_on_drop;
-        let loader = Some(spawn_loader(self.fonts.clone(), self.args.clone()));
+        let live = content::Live::start(self.fonts.clone(), &self.args);
         let mut hud = Hud::new(config.width, config.height);
         hud.quasar = self.args.quasar;
         hud.cinema = self.args.cinema;
@@ -770,7 +654,7 @@ impl App {
             renderer,
             scene,
             look: Look { cinema: self.args.cinema, ..Look::default() },
-            loader,
+            live,
             hud,
             input: Input::default(),
             quality: self.args.scale.map(Quality::Fixed).unwrap_or(Quality::Auto),
@@ -816,7 +700,6 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let fonts = self.fonts.clone();
-        let args = self.args.clone();
         let Some(r) = self.run.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested => el.exit(),
@@ -891,7 +774,7 @@ impl ApplicationHandler for App {
                 if debug() {
                     eprintln!("[debug] key {logical_key:?}");
                 }
-                r.key(el, &logical_key, repeat, &fonts, &args);
+                r.key(el, &logical_key, repeat);
             }
             _ => {}
         }
@@ -919,7 +802,7 @@ impl Running {
         };
         let idx = map[hit.index];
         let p = &mut self.scene.panels[idx];
-        if matches!(p.motion, Motion::Falling { .. }) {
+        if matches!(p.motion, Motion::Falling { .. }) || p.leaving {
             return false;
         }
         p.motion = Motion::Held;
@@ -979,7 +862,7 @@ impl Running {
         }
     }
 
-    fn key(&mut self, el: &ActiveEventLoop, key: &Key, repeat: bool, fonts: &Arc<Fonts>, args: &Args) {
+    fn key(&mut self, el: &ActiveEventLoop, key: &Key, repeat: bool) {
         let ch = match key {
             Key::Character(s) => s.to_lowercase(),
             _ => String::new(),
@@ -1007,10 +890,7 @@ impl Running {
                 self.hud.toast("Layout reset");
             }
             (_, "c") if !repeat => {
-                if self.loader.is_none() {
-                    let mut a = args.clone();
-                    a.demo = args.demo;
-                    self.loader = Some(spawn_loader(fonts.clone(), a));
+                if self.live.capture_again() {
                     self.hud.status = Some("Capturing…".into());
                     self.hud.dirty = true;
                 }
@@ -1100,26 +980,35 @@ impl Running {
         }
     }
 
-    fn poll_loader(&mut self) {
-        let Some(rx) = &self.loader else { return };
-        let mut done = None;
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                Incoming::Status(s) => {
-                    self.hud.status = Some(s);
+    fn poll_live(&mut self) {
+        for notice in self.live.poll(&mut self.scene, &self.renderer) {
+            match notice {
+                content::Notice::Status(s) => {
+                    self.hud.status = s;
                     self.hud.dirty = true;
                 }
-                Incoming::Done { panels, note } => done = Some((panels, note)),
+                content::Notice::Toast(t) => self.hud.toast(t),
+                content::Notice::Replaced => {
+                    self.input.drag = None;
+                    self.input.hover = None;
+                    self.input.last_press = None;
+                }
             }
         }
-        if let Some((panels, note)) = done {
-            self.input.drag = None;
-            self.input.hover = None;
-            install_panels(&self.renderer, &mut self.scene, panels);
-            self.hud.status = None;
-            self.hud.toast(note);
-            self.loader = None;
+    }
+
+    /// Removes panels that have faded away, keeping the input's hold on the
+    /// others.
+    fn reap(&mut self) {
+        let Some(map) = self.scene.reap() else { return };
+        let at = |i: usize| map.get(i).copied().flatten();
+        match self.input.drag.as_mut().map(|d| (at(d.panel), d)) {
+            Some((Some(i), d)) => d.panel = i,
+            Some((None, _)) => self.input.drag = None,
+            None => {}
         }
+        self.input.hover = self.input.hover.and_then(at);
+        self.input.last_press = self.input.last_press.and_then(|(t, i, p)| at(i).map(|i| (t, i, p)));
     }
 
     /// Automatic quality: keeps the GPU work per frame at a share of the
@@ -1176,7 +1065,7 @@ impl Running {
         let dt = (now - self.last).as_secs_f64().min(0.1);
         self.last = now;
         let t = self.start.elapsed().as_secs_f64();
-        self.poll_loader();
+        self.poll_live();
 
         // Camera drifts slowly round when left alone.
         let idle = self.last_input.elapsed().as_secs_f64() > 6.0;
@@ -1192,6 +1081,7 @@ impl Running {
         }
 
         self.scene.update(dt);
+        self.reap();
         let step = (dt / CINEMA_SECONDS) as f32;
         let target = if self.look.cinema { 1.0 } else { 0.0 };
         self.look.letterbox += (target - self.look.letterbox).clamp(-step, step);
@@ -1361,7 +1251,10 @@ impl Running {
 
 // ---------------------------------------------------------------- offscreen
 
-fn offscreen(a: &Args, fonts: &Fonts) {
+const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// A renderer without a window, for still renders, benchmarks and tests.
+fn headless_renderer() -> Renderer {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -1376,10 +1269,14 @@ fn offscreen(a: &Args, fonts: &Fonts) {
     let info = adapter.get_info();
     eprintln!("GPU: {} ({:?})", info.name, info.backend);
     let (device, queue, timestamps) = request_device(&adapter);
-    let format = wgpu::TextureFormat::Rgba8Unorm;
     let t0 = Instant::now();
-    let mut r = Renderer::new(device, queue, format, timestamps);
+    let r = Renderer::new(device, queue, HEADLESS_FORMAT, timestamps);
     eprintln!("assets built in {:.2}s", t0.elapsed().as_secs_f64());
+    r
+}
+
+fn offscreen(a: &Args, fonts: &Fonts) {
+    let mut r = headless_renderer();
     if a.bench.is_some() {
         r.enable_profiling();
     }
@@ -1399,9 +1296,10 @@ fn offscreen(a: &Args, fonts: &Fonts) {
         scene.cam.dist = d;
         scene.cam.t_dist = d;
     }
-    let (panels, note) = load_content(fonts, a, &mut |s| eprintln!("{s}"));
+    let (panels, note) =
+        content::load_content(fonts, a, true, true, &mut std::collections::HashMap::new(), &mut |s| eprintln!("{s}"));
     eprintln!("content: {note}");
-    install_panels(&r, &mut scene, panels);
+    content::install(&r, &mut scene, panels);
     scene.settle();
     scene.time = a.time;
     scene.set_quasar_now(a.quasar);
@@ -1442,7 +1340,7 @@ fn offscreen(a: &Args, fonts: &Fonts) {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: HEADLESS_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,

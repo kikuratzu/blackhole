@@ -322,12 +322,29 @@ pub const CARD_W: u32 = 512;
 pub const CARD_H: u32 = 160;
 const TITLE_BAR: u32 = 44;
 
-/// A window screenshot framed with a title bar, scaled to fit WIN_TEX.
-pub fn window_panel(fonts: &Fonts, shot: &RgbaImage, app_id: &str, title: &str) -> RgbaImage {
+/// The size a screenshot is shown at inside a window panel.
+fn content_size(shot: &RgbaImage) -> (u32, u32) {
     let (sw, sh) = (shot.width().max(1), shot.height().max(1));
     let s = (WIN_TEX as f32 / sw as f32).min((WIN_TEX - TITLE_BAR) as f32 / sh as f32).min(1.0);
     let cw = ((sw as f32 * s).round() as u32).clamp(64, WIN_TEX);
     let ch = ((sh as f32 * s).round() as u32).clamp(32, WIN_TEX - TITLE_BAR);
+    (cw, ch)
+}
+
+/// A screenshot made as small as its panel shows it: worth keeping, to
+/// draw the panel again when only the window's title changes.
+pub fn fit_shot(shot: RgbaImage) -> RgbaImage {
+    let (cw, ch) = content_size(&shot);
+    if shot.dimensions() == (cw, ch) {
+        shot
+    } else {
+        image::imageops::resize(&shot, cw, ch, image::imageops::FilterType::CatmullRom)
+    }
+}
+
+/// A window screenshot framed with a title bar, scaled to fit WIN_TEX.
+pub fn window_panel(fonts: &Fonts, shot: &RgbaImage, app_id: &str, title: &str) -> RgbaImage {
+    let (cw, ch) = content_size(shot);
     let mut img = RgbaImage::from_pixel(cw, ch + TITLE_BAR, image::Rgba([12, 15, 22, 255]));
 
     // Title bar.
@@ -346,7 +363,13 @@ pub fn window_panel(fonts: &Fonts, shot: &RgbaImage, app_id: &str, title: &str) 
     draw_text(&mut img, &fonts.regular, &t, x, 29.0, 20.0, rgb(232, 236, 244));
 
     // Contents, composited over a dark backdrop where the window is translucent.
-    let scaled = image::imageops::resize(shot, cw, ch, image::imageops::FilterType::CatmullRom);
+    let resized;
+    let scaled = if shot.dimensions() == (cw, ch) {
+        shot
+    } else {
+        resized = image::imageops::resize(shot, cw, ch, image::imageops::FilterType::CatmullRom);
+        &resized
+    };
     for (x, y, p) in scaled.enumerate_pixels() {
         blend(&mut img, x as i32, (y + TITLE_BAR) as i32, p.0, 1.0);
     }

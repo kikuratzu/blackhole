@@ -8,7 +8,7 @@ use crate::scene::Source;
 pub fn focus(source: Source) -> Result<(), String> {
     match source {
         Source::Window(id) => capture::focus_window(id),
-        Source::Tab(_) => Err("switching to Firefox tabs needs the Black hole Firefox extension".into()),
+        Source::Tab(_) | Source::Session(_) => Err("switching to Firefox tabs needs the Black hole Firefox extension".into()),
         Source::Static => Err("this is only a picture, there is nothing to open".into()),
     }
 }
@@ -17,7 +17,7 @@ pub fn focus(source: Source) -> Result<(), String> {
 pub fn close(source: Source) -> Result<(), String> {
     match source {
         Source::Window(id) => capture::close_window(id),
-        Source::Tab(_) => Err("closing Firefox tabs needs the Black hole Firefox extension".into()),
+        Source::Tab(_) | Source::Session(_) => Err("closing Firefox tabs needs the Black hole Firefox extension".into()),
         Source::Static => Ok(()),
     }
 }
