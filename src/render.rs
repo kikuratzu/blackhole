@@ -98,9 +98,11 @@ pub struct Renderer {
     bgl_comp: wgpu::BindGroupLayout,
     bgl_bloom: wgpu::BindGroupLayout,
     bgl_final: wgpu::BindGroupLayout,
-    /// Tracer without and with the quasar jets (an override constant, so
-    /// the quiet black hole pays nothing for them).
+    /// Tracers without and with the quasar jets (an override constant, so
+    /// the quiet black hole, and the columns of the screen whose rays cannot
+    /// come near the jets, pay nothing for them).
     p_trace: [wgpu::RenderPipeline; 2],
+    /// Photon ring rays, without and with jets.
     p_trace_ring: [wgpu::RenderPipeline; 2],
     p_comp: wgpu::RenderPipeline,
     p_down0: wgpu::RenderPipeline,
@@ -330,6 +332,55 @@ fn ring_rect(g: &Globals, tw: u32, th: u32) -> Option<(u32, u32, u32, u32)> {
     let clampy = |y: f64| (y.max(0.0) as u32).min(th);
     let (ax, ay, bx, by) = (clampx(x0 - 2.0), clampy(y0 - 2.0), clampx(x1 + 3.0), clampy(y1 + 3.0));
     (bx > ax && by > ay).then_some((ax, ay, bx - ax, by - ay))
+}
+
+/// Trace-resolution columns [x0, x1) holding every ray that may come near the
+/// quasar jets (the test trace_ray makes: the ray's orbital plane meets the
+/// jets' bounding cone no farther out than the ray comes), or None if there
+/// are none. Sampled with a wide margin; the tracer still tests each ray.
+fn jet_strip(g: &Globals) -> Option<(u32, u32)> {
+    use glam::DVec3;
+    let v = |a: [f32; 4]| DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+    let (cam, r0) = (v(g.cam_pos), g.cam_pos[3] as f64);
+    let (fwd, tan_half) = (v(g.cam_fwd), g.cam_fwd[3] as f64);
+    let (right, aspect) = (v(g.cam_right), g.cam_right[3] as f64);
+    let up = v(g.cam_up);
+    let (tw, th) = (g.res[2] as f64, g.res[3] as f64);
+    let e1 = cam / r0;
+    let shrink = (1.0 - 1.0 / r0).max(1e-4).sqrt();
+    // How far the jets' cone reaches over how close the ray comes: 1 or
+    // more means the ray may meet the jets.
+    let reach = |px: f64, py: f64| {
+        let (nx, ny) = (px / tw * 2.0 - 1.0, 1.0 - py / th * 2.0);
+        let dir = (fwd + right * (nx * tan_half * aspect) + up * (ny * tan_half)).normalize();
+        let cos_psi = dir.dot(e1);
+        let sin_psi = (1.0 - cos_psi * cos_psi).max(0.0).sqrt().max(1e-6);
+        let n_y = (e1.cross(dir).y.abs() / sin_psi).min(1.0);
+        let den = n_y - 0.2 * (1.0 - n_y * n_y).max(0.0).sqrt();
+        let r_jets = if den > 1e-3 { 2.1 / den } else { 1e9 };
+        let r_low = if cos_psi < 0.0 { (r0 * sin_psi / shrink - 1.2).max(1.0) } else { r0 };
+        r_jets / r_low
+    };
+    const STEP: f64 = 8.0;
+    let (cols, rows) = ((tw / STEP).ceil() as u32, (th / 32.0).ceil() as u32);
+    let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+    for j in 0..=rows {
+        let py = (j as f64 * 32.0).min(th - 0.5).max(0.5);
+        for i in 0..=cols {
+            let px = (i as f64 * STEP).min(tw - 0.5).max(0.5);
+            if reach(px, py) >= 0.9 {
+                lo = lo.min(px);
+                hi = hi.max(px);
+            }
+        }
+    }
+    if lo > hi {
+        return None;
+    }
+    let tw = tw as u32;
+    let x0 = ((lo - STEP).max(0.0) as u32) & !7;
+    let x1 = (((hi + STEP) as u32 + 8) & !7).min(tw);
+    (x1 > x0).then_some((x0, x1))
 }
 
 fn color_attachment(view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> Option<wgpu::RenderPassColorAttachment<'_>> {
@@ -798,16 +849,33 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let jets = usize::from(globals.jet2[0] > 0.0);
-            pass.set_pipeline(&self.p_trace[jets]);
+            // Columns whose rays may meet the quasar jets get the tracer with
+            // jets, the rest the lean one. The draws must not overlap: a
+            // draw over pixels another one is still tracing waits for it.
+            let strip = if globals.jet2[0] > 0.0 { jet_strip(&globals) } else { None };
+            let parts = match strip {
+                Some((xa, xb)) => [(0, 0, xa), (1, xa, xb), (0, xb, tw)],
+                None => [(0, 0, tw), (0, 0, 0), (0, 0, 0)],
+            };
             pass.set_bind_group(0, &s.bg_trace, &[]);
             pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, tw, th);
-            pass.draw(0..3, 0..1);
+            for &(p, x0, x1) in &parts {
+                let x1 = x1.min(tw);
+                if x1 > x0 {
+                    pass.set_pipeline(&self.p_trace[p]);
+                    pass.set_scissor_rect(x0, 0, x1 - x0, th);
+                    pass.draw(0..3, 0..1);
+                }
+            }
             if let Some((x, y, w, h)) = ring {
-                pass.set_pipeline(&self.p_trace_ring[jets]);
-                pass.set_scissor_rect(x, y, w, h);
-                pass.draw(0..3, 0..4);
+                for &(p, x0, x1) in &parts {
+                    let (a, b) = (x0.max(x), x1.min(x + w));
+                    if b > a {
+                        pass.set_pipeline(&self.p_trace_ring[p]);
+                        pass.set_scissor_rect(a, y, b - a, h);
+                        pass.draw(0..3, 0..4);
+                    }
+                }
             }
         }
         {
