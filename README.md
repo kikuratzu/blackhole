@@ -4,6 +4,11 @@ A real-time, GPU ray-traced Schwarzschild black hole. Your open windows and
 Firefox tabs float around it as panels: drag them, throw them into orbit, or
 drop them through the event horizon. Light from everything is bent by the hole.
 
+Press **M** to turn it into a **quasar**: the hole starts feeding hard, its
+disk heats up to a blue-white blaze and relativistic jets fire from its poles
+(brighter where they head towards you). Press M again and the jets break off
+and fly away while the disk cools down.
+
 ## Run
 
 **Windows:** download `blackhole.exe` from the
@@ -19,7 +24,8 @@ cd blackhole
 cargo run --release
 ```
 
-Add `--demo` to use sample panels instead of your real windows and tabs.
+Add `--demo` to use sample panels instead of your real windows and tabs, or
+`--quasar` to start as a quasar.
 
 Window capture works on Windows and on Linux with the niri compositor; on
 other systems the demo panels are shown. Firefox tabs are read from Firefox's
@@ -38,4 +44,5 @@ Press **H** in the app for the full list.
 | Space, + / - | pause, speed up / slow down time |
 | S, O, R | drop everything, put everything in orbit, reset |
 | C | capture windows and tabs again |
+| M | switch black hole / quasar |
 | F, H, Esc | fullscreen, help, quit |

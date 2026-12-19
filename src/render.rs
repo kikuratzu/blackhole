@@ -24,6 +24,10 @@ pub struct Globals {
     pub steps: [f32; 4],
     /// Set by the renderer.
     pub ring: [f32; 4],
+    /// Quasar jets: (tail, head) of the current and of the previous episode.
+    pub jet: [f32; 4],
+    /// Jet power (0 = none to draw), flow speed, head glow, quasar amount.
+    pub jet2: [f32; 4],
 }
 
 #[repr(C)]
@@ -94,8 +98,10 @@ pub struct Renderer {
     bgl_comp: wgpu::BindGroupLayout,
     bgl_bloom: wgpu::BindGroupLayout,
     bgl_final: wgpu::BindGroupLayout,
-    p_trace: wgpu::RenderPipeline,
-    p_trace_ring: wgpu::RenderPipeline,
+    /// Tracer without and with the quasar jets (an override constant, so
+    /// the quiet black hole pays nothing for them).
+    p_trace: [wgpu::RenderPipeline; 2],
+    p_trace_ring: [wgpu::RenderPipeline; 2],
     p_comp: wgpu::RenderPipeline,
     p_down0: wgpu::RenderPipeline,
     p_down: wgpu::RenderPipeline,
@@ -221,6 +227,19 @@ fn pipeline(
     entry: &str,
     targets: &[Option<wgpu::ColorTargetState>],
 ) -> wgpu::RenderPipeline {
+    pipeline_with(device, label, layout, module, entry, targets, &[])
+}
+
+/// As `pipeline`, with values for the shader's override constants.
+fn pipeline_with(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+    constants: &[(&str, f64)],
+) -> wgpu::RenderPipeline {
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &[Some(layout)],
@@ -241,7 +260,7 @@ fn pipeline(
         fragment: Some(wgpu::FragmentState {
             module,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
             targets,
         }),
         multiview_mask: None,
@@ -441,28 +460,34 @@ impl Renderer {
         let m_bloom = shader(&device, "bloom", include_str!("shaders/bloom.wgsl"));
         let m_final = shader(&device, "final", include_str!("shaders/final.wgsl"));
 
-        let p_trace = pipeline(&device, "trace", &bgl_trace, &m_trace, "fs_trace", &[target(HDR), target(ATTR)]);
+        let jets = |on: bool| [("JETS", if on { 1.0 } else { 0.0 })];
+        let p_trace = [false, true].map(|on| {
+            pipeline_with(&device, "trace", &bgl_trace, &m_trace, "fs_trace", &[target(HDR), target(ATTR)], &jets(on))
+        });
         // Photon ring: four more rays' emission, each a fifth, added on.
         let ring_blend = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
-        let p_trace_ring = pipeline(
-            &device,
-            "trace ring",
-            &bgl_trace,
-            &m_trace,
-            "fs_trace_ring",
-            &[
-                Some(wgpu::ColorTargetState {
-                    format: HDR,
-                    blend: Some(wgpu::BlendState { color: ring_blend, alpha: ring_blend }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-                Some(wgpu::ColorTargetState { format: ATTR, blend: None, write_mask: wgpu::ColorWrites::empty() }),
-            ],
-        );
+        let p_trace_ring = [false, true].map(|on| {
+            pipeline_with(
+                &device,
+                "trace ring",
+                &bgl_trace,
+                &m_trace,
+                "fs_trace_ring",
+                &[
+                    Some(wgpu::ColorTargetState {
+                        format: HDR,
+                        blend: Some(wgpu::BlendState { color: ring_blend, alpha: ring_blend }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState { format: ATTR, blend: None, write_mask: wgpu::ColorWrites::empty() }),
+                ],
+                &jets(on),
+            )
+        });
         let p_comp = pipeline(&device, "composite", &bgl_comp, &m_comp, "fs_composite", &[target(HDR)]);
         let p_down0 = pipeline(&device, "bloom down 0", &bgl_bloom, &m_bloom, "fs_down_first", &[target(HDR)]);
         let p_down = pipeline(&device, "bloom down", &bgl_bloom, &m_bloom, "fs_down", &[target(HDR)]);
@@ -773,13 +798,14 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.p_trace);
+            let jets = usize::from(globals.jet2[0] > 0.0);
+            pass.set_pipeline(&self.p_trace[jets]);
             pass.set_bind_group(0, &s.bg_trace, &[]);
             pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, tw, th);
             pass.draw(0..3, 0..1);
             if let Some((x, y, w, h)) = ring {
-                pass.set_pipeline(&self.p_trace_ring);
+                pass.set_pipeline(&self.p_trace_ring[jets]);
                 pass.set_scissor_rect(x, y, w, h);
                 pass.draw(0..3, 0..4);
             }

@@ -27,6 +27,9 @@ struct TraceOut {
 
 const MAX_STEPS: i32 = 400;
 
+// Set per pipeline: whether this tracer draws the quasar jets at all.
+override JETS: bool = true;
+
 // Step in orbital angle: grows with distance (light bends little far out),
 // bounded so that one step never covers more than steps.w * r of path.
 fn step_size(u: f32, du: f32) -> f32 {
@@ -224,6 +227,112 @@ fn disk_emission(p: vec3<f32>, r: f32, n_ph: vec3<f32>, plen: f32, order: f32) -
     return vec4<f32>(col * (lum * alpha), alpha);
 }
 
+// ---------------------------------------------------------------- quasar jets
+//
+// Two jets of plasma along the spin axis (y), launched just above the
+// hole. Each is a tube whose radius grows with height: a narrow bright
+// spine inside a limb-brightened sheath, streaked along the flow, with
+// knots streaming outwards. Brightness falls with height; the bulk flow
+// beams light forwards (Doppler), and gravity redshifts the base.
+//
+// The cross-section is a sum of Gaussians, so along any straight piece of
+// a ray it integrates exactly (erf): the spine, far thinner than a pixel at
+// a distance, never falls between samples.
+
+const JET_LEN: f32 = 420.0;   // must match scene::JET_LEN
+const JET_BETA: f32 = 0.6;    // bulk speed of the visible flow (units of c)
+const JET_GAMMA: f32 = 1.25;  // its Lorentz factor
+const JET_SHEATH: vec3<f32> = vec3<f32>(0.34, 0.47, 1.0);
+const JET_SPINE: vec3<f32> = vec3<f32>(0.78, 0.86, 1.0);
+
+fn jet_width(y: f32) -> f32 {
+    return 0.32 + 0.045 * y + 0.26 * sqrt(y);
+}
+
+// Error function, absolute error below 2e-4 (Winitzki's approximation),
+// accurate for tiny arguments too.
+fn erf_approx(x: f32) -> f32 {
+    let x2 = x * x;
+    let t = x2 * (1.2732395 + 0.147 * x2) / (1.0 + 0.147 * x2);
+    let m = select(1.0 - exp(-t), t * (1.0 - 0.5 * t), t < 1e-3);
+    return sign(x) * sqrt(max(m, 0.0));
+}
+
+// Integral over x in [x0, x1] of exp(-(k x)^2), for k >= 0.
+fn gauss_int(k: f32, x0: f32, x1: f32) -> f32 {
+    let kk = max(k, 1e-12);
+    return 0.88622693 * (erf_approx(kk * x1) - erf_approx(kk * x0)) / kk;
+}
+
+// How much of the jet is lit at height y: between tail and head of either
+// episode, with a hot working surface at the head while it is launched.
+fn jet_lit(y: f32) -> f32 {
+    let a = smoothstep(G.jet.x, G.jet.x + 12.0, y) * (1.0 - smoothstep(G.jet.y - 14.0, G.jet.y, y));
+    let b = smoothstep(G.jet.z, G.jet.z + 12.0, y) * (1.0 - smoothstep(G.jet.w - 14.0, G.jet.w, y));
+    let d = (y - G.jet.y + 9.0) / 8.0;
+    let head = G.jet2.z * 3.5 * exp(-d * d);
+    return min(a + b, 1.0) * (1.0 + head);
+}
+
+// Jet light gathered along p0 + t d, t in [0, t_end] (d spans the whole
+// piece; plen = path length at p0). Returns the light and the parameter t
+// of the piece's closest approach to the axis, where it is concentrated.
+fn jet_piece(p0: vec3<f32>, d: vec3<f32>, t_end: f32, plen: f32) -> vec4<f32> {
+    let dd = max(d.x * d.x + d.z * d.z, 1e-12);
+    let t_ax = -(p0.x * d.x + p0.z * d.z) / dd;
+    let ts = clamp(t_ax, 0.0, t_end);
+    let pc = p0 + d * ts;
+    let y = abs(pc.y);
+    if (y < 1.4 || y > JET_LEN) {
+        return vec4<f32>(0.0, 0.0, 0.0, ts);
+    }
+    // Beyond 2.5 radii the profile is below 0.2% of its peak.
+    let w = jet_width(y);
+    let rc2 = pc.x * pc.x + pc.z * pc.z;
+    if (rc2 > 6.25 * w * w) {
+        return vec4<f32>(0.0, 0.0, 0.0, ts);
+    }
+    let lit = jet_lit(y) * smoothstep(1.4, 4.2, y) * (1.0 - smoothstep(JET_LEN * 0.55, JET_LEN, y));
+    if (lit <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, ts);
+    }
+
+    // Closest approach of the whole line: rho^2(t) = rho_min^2 + (t - t_ax)^2 dd.
+    let pa = p0 + d * t_ax;
+    let q_min = (pa.x * pa.x + pa.z * pa.z) / (w * w);
+    let k = sqrt(dd) / w;
+    let x0 = -t_ax;
+    let x1 = t_end - t_ax;
+    let len = length(d);
+    // Sheath exp(-q) - exp(-3q) is hollow (limb brightened); spine exp(-9q).
+    let g1 = exp(-q_min) * gauss_int(k, x0, x1);
+    let g3 = exp(-3.0 * q_min) * gauss_int(k * 1.7320508, x0, x1);
+    let g9 = exp(-9.0 * q_min) * gauss_int(k * 3.0, x0, x1);
+
+    // Streaks along the flow, mapped by height (moving outwards with the
+    // plasma) and signed offset across the line of sight.
+    let side = select(-1.0, 1.0, pc.y >= 0.0);
+    let across = normalize(vec3<f32>(d.z, 0.0, -d.x) + vec3<f32>(1e-7, 0.0, 0.0));
+    let sig = dot(pa, across) / w;
+    let s = y - G.jet2.y * G.cam_up.w;
+    let foot = (plen + ts * len) * G.extra.y / G.gbuf.z;
+    let lod = log2(max(foot * 95.0 / w, 1.0));
+    let fil = textureSampleLevel(noise_tex, samp_repeat, vec2<f32>(s * 0.0044 + side * 0.31, sig * 0.09 + side * 0.17), lod).r;
+    let kn = textureSampleLevel(noise_tex, samp_repeat, vec2<f32>(s * 0.0056 + side * 0.53, sig * 0.02 + 0.5), lod).g;
+    let knot = 0.45 + 5.0 * pow(clamp(kn * 1.3 - 0.3, 0.0, 1.0), 3.0);
+    let streak = 0.25 + 1.6 * fil * fil;
+
+    // Brightness along the jet, beaming by the outflow and gravitational redshift.
+    let fall = pow(1.0 + y / 12.0, -1.15);
+    let n_light = -d / max(len, 1e-6);
+    let delta = 1.0 / (JET_GAMMA * (1.0 - JET_BETA * n_light.y * side));
+    let r = length(pc);
+    let g = mix(1.0, delta, G.disk.w) * sqrt(max(1.0 - 1.0 / r, 1e-4)) * G.extra.x;
+    let amp = G.jet2.x * lit * fall * pow(g, 2.7) * len / w;
+    let light = (JET_SHEATH * ((g1 - g3) * streak * 1.4) + JET_SPINE * (g9 * 2.2)) * (knot * amp);
+    return vec4<f32>(light, ts);
+}
+
 fn ray_dir(px: vec2<f32>) -> vec3<f32> {
     let ndc = vec2<f32>(px.x / G.res.z * 2.0 - 1.0, 1.0 - px.y / G.res.w * 2.0);
     let tan_half = G.cam_fwd.w;
@@ -264,6 +373,23 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
     }
     var act = active_set(cands, 0.0, e1, e2);
 
+    // Can this ray come near the jets at all? They lie inside the cone
+    // rho < 2.1 + 0.2 |y| (2.5 jet radii, see jet_piece), which a tilted orbital
+    // plane meets only within r_jets of the hole. The ray gets no closer to
+    // the hole than the camera if it heads outwards, else than (a lower bound
+    // on) its periapsis.
+    var r_jets = 0.0;
+    if (JETS && G.jet2.x > 0.0) {
+        let ny = abs(lnorm.y);
+        let den = ny - 0.2 * sqrt(max(1.0 - ny * ny, 0.0));
+        r_jets = select(1e9, 2.1 / den, den > 1e-3);
+        let b_imp = r0 * sin_psi * inverseSqrt(max(1.0 - 1.0 / r0, 1e-4));
+        let r_low = select(r0, max(b_imp - 1.2, 1.0), cos_psi < 0.0);
+        if (r_low > r_jets) {
+            r_jets = 0.0;
+        }
+    }
+
     let r_in = G.disk.x;
     let r_out = G.disk.y;
     let esc_u = G.look.w;
@@ -279,10 +405,31 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
     var pos = cam;
     var fy = e1.y;
     var path = 0.0;
+    var esc_dir = vec3<f32>(0.0);
     var res: TraceOut;
     res.attr = vec4<f32>(0.0);
 
-    for (var it = 0; it < MAX_STEPS; it++) {
+    // After the ray escapes, the jets (which reach far beyond) are followed
+    // along a few straight pieces, as extra iterations of this same loop so
+    // that its jet code exists once.
+    var straight = false;
+    var piece = 0;
+    var l_end = 0.0;
+    for (var it = 0; it < MAX_STEPS + 6; it++) {
+        // The piece of the ray whose jet light is gathered this iteration,
+        // and what lies in front of it within the piece.
+        var j_p0 = vec3<f32>(0.0);
+        var j_d = vec3<f32>(0.0);
+        var j_end = 1.0;
+        var j_plen = 0.0;
+        var j_w = vec4<f32>(trans, 2.0, 0.0, 0.0); // transmittance; disk t, alpha; panel alpha
+        var j_tb = 2.0;
+        var j_near = false;
+        var stop = false;
+        if (!straight) {
+        if (it >= MAX_STEPS) {
+            break;
+        }
         if (phi >= act.next) {
             act = active_set(cands, phi, e1, e2);
         }
@@ -410,6 +557,14 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
             }
         }
 
+        j_near = JETS && max(u, un) * r_jets > 0.97;
+        j_p0 = pos;
+        j_d = seg;
+        j_end = select(1.0, best_t, best_i >= 0 && !see_through);
+        j_plen = path;
+        j_w = vec4<f32>(trans, tc, dem.a, pem_a);
+        j_tb = best_t;
+
         // Composite what was met, front to back.
         if (tc < best_t) {
             col += trans * dem.rgb;
@@ -424,13 +579,10 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
             trans *= 1.0 - dem.a;
         }
         if (best_i >= 0 && !see_through) {
-            break;
-        }
-
-        if (trans < 0.004) {
-            break; // the disk is opaque here
-        }
-
+            stop = true;
+        } else if (trans < 0.004) {
+            stop = true; // the disk is opaque here
+        } else {
         path += seg_len;
         u = un;
         du = dun;
@@ -441,7 +593,61 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
         if (u < esc_u && du < 0.0) {
             // Past everything and receding: finish the orbit analytically.
             let phi_inf = phi + tail_angle(u, du);
-            res.attr = vec4<f32>(cos(phi_inf) * e1 + sin(phi_inf) * e2, 1.0);
+            let dir_inf = cos(phi_inf) * e1 + sin(phi_inf) * e2;
+            res.attr = vec4<f32>(dir_inf, 1.0);
+            // The jets reach far beyond: from here on light runs almost
+            // straight, between its current and its final direction.
+            let cc = cos(phi);
+            let sc = sin(phi);
+            let tang = normalize((-sc * e1 + cc * e2) * u - (cc * e1 + sc * e2) * du);
+            esc_dir = normalize(tang + dir_inf);
+            if (JETS && u * r_jets > 0.97) {
+                straight = true;
+                let bq = dot(pos, esc_dir);
+                let cq = dot(pos, pos) - JET_LEN * JET_LEN * 1.1;
+                l_end = max(-bq + sqrt(max(bq * bq - cq, 0.0)), 0.0);
+            } else {
+                stop = true;
+            }
+        }
+        }
+        } else {
+            // Straight on from the escape point, in pieces that grow with
+            // distance (as the jets widen).
+            let f0 = f32(piece) / 6.0;
+            let f1 = f32(piece + 1) / 6.0;
+            let l0 = l_end * f0 * f0;
+            let l1 = l_end * f1 * f1;
+            j_p0 = pos + esc_dir * l0;
+            j_d = esc_dir * (l1 - l0);
+            j_plen = path + l0;
+            j_near = true;
+            piece += 1;
+            stop = piece >= 6;
+        }
+
+        // Jet light along this piece: optically thin, it only adds light,
+        // dimmed by whatever of the piece lies in front of it. A cheap test
+        // against the jets' bounding cone first.
+        if (j_near) {
+            let dd = max(j_d.x * j_d.x + j_d.z * j_d.z, 1e-12);
+            let ts = clamp(-(j_p0.x * j_d.x + j_p0.z * j_d.z) / dd, 0.0, j_end);
+            let pc = j_p0 + j_d * ts;
+            let yc = abs(pc.y);
+            let rb = 2.1 + 0.2 * yc;
+            if (yc >= 1.4 && yc <= JET_LEN && pc.x * pc.x + pc.z * pc.z < rb * rb) {
+                let jl = jet_piece(j_p0, j_d, j_end, j_plen);
+                var wj = j_w.x;
+                if (jl.w > j_w.y) {
+                    wj *= 1.0 - j_w.z;
+                }
+                if (jl.w > j_tb) {
+                    wj *= 1.0 - j_w.w;
+                }
+                col += wj * jl.rgb;
+            }
+        }
+        if (stop) {
             break;
         }
     }

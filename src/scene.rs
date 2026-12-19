@@ -9,6 +9,19 @@ use glam::{DVec2, DVec3};
 /// GM in units where r_s = 1 and c = 1.
 pub const GM: f64 = 0.5;
 pub const DISK_IN: f64 = 3.0;
+/// Quasar jets: how far out they reach (must match JET_LEN in trace.wgsl).
+pub const JET_LEN: f64 = 420.0;
+/// Where the jets' plasma is gone for good.
+const JET_END: f64 = JET_LEN + 40.0;
+
+/// Distance a jet front has run `t` real seconds after a launch or a
+/// cut-off: slow at first, so the start shows up close, then racing out
+/// (the whole length in about four seconds, a show of the launch).
+fn jet_front(t: f64) -> f64 {
+    2.2 * ((1.35 * t).exp() - 1.0) + 3.0 * t
+}
+/// Real seconds the disk takes to heat up or cool down on a switch.
+const QUASAR_SWITCH_SECONDS: f64 = 1.8;
 pub const DISK_OUT: f64 = 14.0;
 pub const MAX_PANELS: usize = 32;
 
@@ -364,6 +377,40 @@ pub fn circular_speed(r: f64) -> f64 {
 
 // ---------------------------------------------------------------- scene
 
+/// One outburst of the jets: plasma between its tail and its head (distance
+/// from the hole along the axis). The head runs out from the launch; the
+/// tail follows once the jets have been cut off.
+#[derive(Clone, Copy, Debug)]
+pub struct JetEpisode {
+    /// Real seconds since the launch (negative: no episode).
+    pub age: f64,
+    /// Real seconds since the cut-off, if there was one.
+    pub off_age: Option<f64>,
+}
+
+impl JetEpisode {
+    pub const NONE: JetEpisode = JetEpisode { age: -1.0, off_age: None };
+    pub fn launch() -> JetEpisode {
+        JetEpisode { age: 0.0, off_age: None }
+    }
+    pub fn head(&self) -> f64 {
+        if self.age < 0.0 { -100.0 } else { jet_front(self.age).min(JET_END) }
+    }
+    pub fn tail(&self) -> f64 {
+        match self.off_age {
+            Some(t) if self.age >= 0.0 => jet_front(t).min(JET_END),
+            _ => -100.0,
+        }
+    }
+    pub fn alive(&self) -> bool {
+        self.age >= 0.0 && self.tail() < JET_END
+    }
+    /// Still being launched from the hole.
+    pub fn fed(&self) -> bool {
+        self.age >= 0.0 && self.off_age.is_none()
+    }
+}
+
 pub struct Scene {
     pub panels: Vec<PanelObj>,
     pub cam: Camera,
@@ -374,6 +421,12 @@ pub struct Scene {
     pub doppler_target: f32,
     pub auto_orbit: bool,
     pub events: Vec<String>,
+    /// Quasar mode: the hole feeds hard, the disk blazes and jets fire.
+    pub quasar: bool,
+    /// 0..1, how far the switch to quasar has gone (linear; eased on use).
+    pub quasar_mix: f64,
+    /// The current jet episode and the remnant of the previous one.
+    pub jets: [JetEpisode; 2],
 }
 
 fn hash01(i: usize, salt: u64) -> f64 {
@@ -396,6 +449,61 @@ impl Scene {
             doppler_target: 1.0,
             auto_orbit: true,
             events: Vec::new(),
+            quasar: false,
+            quasar_mix: 0.0,
+            jets: [JetEpisode::NONE; 2],
+        }
+    }
+
+    /// Switches between a quiet black hole and a quasar. The disk heats up
+    /// or cools down over a couple of seconds; jets launch from the poles,
+    /// or are cut off at the base and fly away.
+    pub fn set_quasar(&mut self, on: bool) {
+        if on == self.quasar {
+            return;
+        }
+        self.quasar = on;
+        if on {
+            if self.jets[0].alive() {
+                self.jets[1] = self.jets[0];
+            }
+            self.jets[0] = JetEpisode::launch();
+        } else if self.jets[0].fed() {
+            self.jets[0].off_age = Some(0.0);
+        }
+    }
+
+    /// Quasar mode fully developed, as if it had always been on.
+    pub fn set_quasar_now(&mut self, on: bool) {
+        self.quasar = on;
+        self.quasar_mix = if on { 1.0 } else { 0.0 };
+        self.jets = [JetEpisode::NONE; 2];
+        if on {
+            self.jets[0] = JetEpisode { age: 100.0, off_age: None };
+        }
+    }
+
+    /// Eased 0..1 amount of quasar: drives the disk's heat and brightness.
+    pub fn quasar_amount(&self) -> f64 {
+        let x = self.quasar_mix.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    }
+
+    fn update_quasar(&mut self, dt_real: f64) {
+        let target = if self.quasar { 1.0 } else { 0.0 };
+        let step = dt_real / QUASAR_SWITCH_SECONDS;
+        self.quasar_mix += (target - self.quasar_mix).clamp(-step, step);
+        for j in &mut self.jets {
+            if j.age < 0.0 {
+                continue;
+            }
+            j.age = (j.age + dt_real).min(100.0);
+            if let Some(t) = &mut j.off_age {
+                *t += dt_real;
+            }
+            if !j.alive() {
+                *j = JetEpisode::NONE;
+            }
         }
     }
 
@@ -548,6 +656,7 @@ impl Scene {
         let dt = if self.paused { 0.0 } else { dt_real * self.time_scale };
         self.time += dt;
         self.cam.update(dt_real);
+        self.update_quasar(dt_real);
         let kd = 1.0 - (-dt_real * 4.0).exp() as f32;
         self.doppler += (self.doppler_target - self.doppler) * kd;
         let time = self.time;

@@ -51,6 +51,8 @@ struct Args {
     steps: Option<[f32; 4]>,
     drop: Option<usize>,
     simulate: f64,
+    quasar: bool,
+    switch: bool,
 }
 
 fn usage() -> ! {
@@ -62,7 +64,8 @@ fn usage() -> ! {
          --no-tabs         don't read open Firefox tabs\n\
          --max-windows N   at most N windows (default 10)\n\
          --max-tabs N      at most N tabs (default 20)\n\
-         --quality Q       fixed render scale 0.3..1 instead of automatic\n\n\
+         --quality Q       fixed render scale 0.3..1 instead of automatic\n\
+         --quasar          start as a quasar (press M to switch)\n\n\
          offscreen (no window):\n\
          --shot FILE.png   render one frame to a PNG (demo content unless --real)\n\
          --bench N         render N frames and report the time per frame\n\
@@ -70,7 +73,9 @@ fn usage() -> ! {
          --time T          simulation time for --shot\n\
          --yaw/--pitch/--dist   camera for --shot (degrees, degrees, r_s)\n\
          --hud             draw the help overlay in --shot\n\
-         --real            use real windows and tabs in --shot / --bench"
+         --real            use real windows and tabs in --shot / --bench\n\
+         --simulate S      run the simulation S seconds before the --shot\n\
+         --switch          switch black hole / quasar as the simulation starts"
     );
     std::process::exit(0)
 }
@@ -95,6 +100,8 @@ fn parse_args() -> Args {
         steps: None,
         drop: None,
         simulate: 0.0,
+        quasar: false,
+        switch: false,
     };
     let mut real = false;
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -140,6 +147,8 @@ fn parse_args() -> Args {
             "--hud" => a.hud = true,
             "--drop" => a.drop = Some(num(next(&mut i)) as usize),
             "--simulate" => a.simulate = num(next(&mut i)),
+            "--quasar" => a.quasar = true,
+            "--switch" => a.switch = true,
             "--steps" => {
                 let s = next(&mut i);
                 let v: Vec<f32> = s.split(',').map(|x| num(x.to_string()) as f32).collect();
@@ -174,6 +183,10 @@ struct Look {
     nebula_gain: f32,
     disk_gain: f32,
     t_peak: f32,
+    /// The same two as a quasar, and the jets' brightness.
+    disk_gain_quasar: f32,
+    t_peak_quasar: f32,
+    jet_power: f32,
     grain: f32,
     vignette: f32,
     panel_gain: f32,
@@ -191,6 +204,9 @@ impl Default for Look {
             nebula_gain: 1.0,
             disk_gain: 2.6,
             t_peak: 5200.0,
+            disk_gain_quasar: 5.0,
+            t_peak_quasar: 22000.0,
+            jet_power: 1.0,
             grain: 0.012,
             vignette: 0.25,
             panel_gain: 1.0,
@@ -201,6 +217,9 @@ impl Default for Look {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Speed of the jets' plasma pattern (units of c): knots stream outwards.
+const JET_FLOW: f32 = 0.95;
+
 fn make_globals(
     scene: &Scene,
     b: &scene::Basis,
@@ -216,6 +235,8 @@ fn make_globals(
 ) -> Globals {
     let v = |x: DVec3, w: f64| [x.x as f32, x.y as f32, x.z as f32, w as f32];
     let dist = b.pos.length();
+    let q = scene.quasar_amount() as f32;
+    let lerp = |a: f32, b: f32| a + (b - a) * q;
     Globals {
         cam_pos: v(b.pos, dist),
         cam_fwd: v(b.fwd, b.tan_half),
@@ -223,7 +244,7 @@ fn make_globals(
         cam_up: v(b.up, scene.time),
         res: [full.0 as f32, full.1 as f32, trace.0 as f32, trace.1 as f32],
         gbuf: [full.0 as f32, full.1 as f32, trace.0 as f32 / full.0 as f32, panels as f32],
-        disk: [scene::DISK_IN as f32, scene::DISK_OUT as f32, look.t_peak, scene.doppler],
+        disk: [scene::DISK_IN as f32, scene::DISK_OUT as f32, lerp(look.t_peak, look.t_peak_quasar), scene.doppler],
         look: [
             look.exposure,
             if look.bloom_on { look.bloom } else { 0.0 },
@@ -231,7 +252,7 @@ fn make_globals(
             esc_u as f32,
         ],
         post: [look.grain, look.vignette, if encode_srgb { 1.0 } else { 0.0 }, real_time as f32],
-        misc: [if hud { 1.0 } else { 0.0 }, look.nebula_gain, look.disk_gain, look.flow_period],
+        misc: [if hud { 1.0 } else { 0.0 }, look.nebula_gain, lerp(look.disk_gain, look.disk_gain_quasar), look.flow_period],
         extra: [
             (1.0 / (1.0 - 1.0 / dist).max(1e-3).sqrt()) as f32,
             (2.0 * b.tan_half / full.1 as f64) as f32,
@@ -240,6 +261,18 @@ fn make_globals(
         ],
         steps: look.steps,
         ring: [0.0; 4],
+        jet: [
+            scene.jets[0].tail() as f32,
+            scene.jets[0].head() as f32,
+            scene.jets[1].tail() as f32,
+            scene.jets[1].head() as f32,
+        ],
+        jet2: [
+            if scene.jets.iter().any(|j| j.alive()) { look.jet_power } else { 0.0 },
+            JET_FLOW,
+            if scene.jets[0].fed() { (1.0 - scene.jets[0].head() / scene::JET_LEN).clamp(0.0, 1.0) as f32 } else { 0.0 },
+            q,
+        ],
     }
 }
 
@@ -403,9 +436,11 @@ struct Hud {
     status: Option<String>,
     toasts: Vec<(String, Instant)>,
     stats_text: String,
+    /// The help's title follows the mode.
+    quasar: bool,
 }
 
-const KEYS: [(&str, &str); 14] = [
+const KEYS: [(&str, &str); 15] = [
     ("Drag a window or tab", "move it (it is lensed too)"),
     ("Release while moving", "throw it: orbit or fall in"),
     ("Scroll while dragging", "push it away / pull it closer"),
@@ -417,6 +452,7 @@ const KEYS: [(&str, &str); 14] = [
     ("O", "put everything in orbit"),
     ("R", "reset the layout, bring lost ones back"),
     ("C", "capture windows and tabs again"),
+    ("M", "switch black hole / quasar"),
     ("D  ·  B  ·  A", "Doppler beaming · bloom · auto-orbit"),
     ("Tab  ·  I", "render quality · stats"),
     ("F  ·  H  ·  Esc", "fullscreen · this help · quit"),
@@ -432,6 +468,7 @@ impl Hud {
             status: None,
             toasts: Vec::new(),
             stats_text: String::new(),
+            quasar: false,
         }
     }
 
@@ -495,11 +532,16 @@ impl Hud {
             let ph = 120.0 * ui + row * KEYS.len() as f32;
             let (x0, y0) = ((w - pw) * 0.5, ((h - ph) * 0.5).max(10.0));
             art::fill_round_rect(&mut self.img, x0, y0, x0 + pw, y0 + ph, 22.0 * ui, [12, 14, 21, 225]);
-            art::draw_text(&mut self.img, bold, "Black hole", x0 + 32.0 * ui, y0 + 52.0 * ui, 30.0 * ui, [245, 247, 252, 255]);
+            let (title, line) = if self.quasar {
+                ("Quasar", "The black hole feeds hard: its disk blazes, jets fire from its poles.")
+            } else {
+                ("Black hole", "Light bends around a Schwarzschild black hole, ray traced live.")
+            };
+            art::draw_text(&mut self.img, bold, title, x0 + 32.0 * ui, y0 + 52.0 * ui, 30.0 * ui, [245, 247, 252, 255]);
             art::draw_text(
                 &mut self.img,
                 reg,
-                "Light bends around a Schwarzschild black hole, ray traced live.",
+                line,
                 x0 + 32.0 * ui,
                 y0 + 82.0 * ui,
                 15.0 * ui,
@@ -649,8 +691,10 @@ impl App {
         let mut renderer = Renderer::new(device, queue, format, timestamps);
         renderer.resize(config.width, config.height);
         let mut scene = Scene::new();
+        scene.set_quasar_now(self.args.quasar);
         let loader = Some(spawn_loader(self.fonts.clone(), self.args.clone()));
         let mut hud = Hud::new(config.width, config.height);
+        hud.quasar = self.args.quasar;
         hud.status = Some("Starting…".into());
         if let Some(info) = Some(adapter.get_info()) {
             hud.stats_text = format!("{} · {:?}", info.name, info.backend);
@@ -901,6 +945,17 @@ impl Running {
                     "Doppler beaming: physical (approaching side brighter and bluer)"
                 } else {
                     "Doppler beaming: subtle (film look)"
+                });
+            }
+            (_, "m") if !repeat => {
+                let on = !self.scene.quasar;
+                self.scene.set_quasar(on);
+                self.hud.quasar = on;
+                self.hud.dirty = true;
+                self.hud.toast(if on {
+                    "Quasar: the hole is feeding, its disk blazes and jets fire"
+                } else {
+                    "Black hole: feeding stops, the jets break off"
                 });
             }
             (_, "a") if !repeat => {
@@ -1229,6 +1284,10 @@ fn offscreen(a: &Args, fonts: &Fonts) {
     install(&r, &mut scene, panels);
     scene.settle();
     scene.time = a.time;
+    scene.set_quasar_now(a.quasar);
+    if a.switch {
+        scene.set_quasar(!a.quasar);
+    }
     // Test states: let one panel go (by index) and run the simulation.
     if let Some(k) = a.drop {
         if let Some(p) = scene.panels.get_mut(k) {
@@ -1248,6 +1307,7 @@ fn offscreen(a: &Args, fonts: &Fonts) {
     }
 
     let mut hud = Hud::new(w, h);
+    hud.quasar = scene.quasar;
     if a.hud {
         hud.help = true;
         hud.toast(note);

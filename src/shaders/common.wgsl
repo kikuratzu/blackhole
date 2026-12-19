@@ -16,6 +16,8 @@ struct Globals {
     extra: vec4<f32>,      // camera redshift factor, radians per full-res pixel, panel gain, frame
     steps: vec4<f32>,      // ray step in phi: min, r coefficient, max; max step as a fraction of r
     ring: vec4<f32>,       // x = 1 while the photon ring gets extra rays (set by the renderer)
+    jet: vec4<f32>,        // quasar jets: tail, head of the current episode; tail, head of the last
+    jet2: vec4<f32>,       // jet power (0 = none), flow speed, head glow, quasar amount 0..1
 };
 
 struct Panel {
