@@ -9,8 +9,8 @@
 //! legs and both ways, is JSON preceded by its length (4 bytes, little-endian).
 //!
 //! From the extension: `{"type":"tabs","tabs":[{id, title, url, pinned,
-//! lastAccessed, hidden, incognito}, ...]}` whenever tabs change.
-//! To the extension: `{"type":"activate","id":N}` and `{"type":"close","id":N}`.
+//! lastAccessed, hidden, incognito}, ...]}` whenever tabs change. Nothing is
+//! ever sent to the extension: it only tells, it never acts on tabs.
 
 use crate::capture::{self, Tab};
 use crate::content::Incoming;
@@ -151,20 +151,9 @@ fn write_ipc_file(port: u16, token: &str) -> Result<(), String> {
 
 // ---------------------------------------------------------------- app side
 
-/// The connection to the extension's host, while one is up.
-static PEER: Mutex<Option<TcpStream>> = Mutex::new(None);
 /// Which connection is the current one (a newer one replaces an older one).
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Sends a command to the Firefox extension.
-pub fn send(msg: &Value) -> Result<(), String> {
-    let mut peer = lock(&PEER);
-    let Some(s) = peer.as_mut() else {
-        return Err("Firefox is not connected (is the Black hole extension installed?)".into());
-    };
-    write_frame(s, msg.to_string().as_bytes()).map_err(|e| format!("Firefox did not take the command: {e}"))
-}
 
 /// The tabs in a `tabs` message from the extension (private and hidden
 /// ones left out).
@@ -208,9 +197,7 @@ fn handle(mut stream: TcpStream, token: &str, tx: &Sender<Incoming>) {
     if greet_host(&mut stream, token).is_none() {
         return;
     }
-    let Ok(writer) = stream.try_clone() else { return };
     let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    *lock(&PEER) = Some(writer);
     CURRENT.store(id, Ordering::SeqCst);
     if tx.send(Incoming::Extension(true)).is_err() {
         return;
@@ -225,7 +212,6 @@ fn handle(mut stream: TcpStream, token: &str, tx: &Sender<Incoming>) {
         }
     }
     if CURRENT.load(Ordering::SeqCst) == id {
-        *lock(&PEER) = None;
         let _ = tx.send(Incoming::Extension(false));
     }
 }
@@ -246,9 +232,10 @@ fn connect_app() -> Option<(TcpStream, String)> {
     Some((stream, token))
 }
 
-/// Runs as Firefox's native messaging host: relays between Firefox (stdin
-/// and stdout) and the app, waiting for the app while it is not running,
-/// until Firefox closes the pipe. Never writes anything else to stdout.
+/// Runs as Firefox's native messaging host: passes the extension's tab
+/// lists (from stdin) on to the app, waiting for the app while it is not
+/// running, until Firefox closes the pipe. Writes nothing to stdout, so
+/// nothing ever reaches the extension.
 pub fn run_host() -> ! {
     let latest_tabs: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let app: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
@@ -284,11 +271,9 @@ pub fn run_host() -> ! {
                 Some(())
             });
             if up.is_some() {
-                while let Ok(msg) = read_frame(&mut stream) {
-                    if write_frame(&mut io::stdout().lock(), &msg).is_err() {
-                        std::process::exit(0);
-                    }
-                }
+                // Only to notice when the app goes away: nothing it might
+                // send is passed on.
+                while read_frame(&mut stream).is_ok() {}
                 *lock(&app) = None;
             }
         }
@@ -350,8 +335,8 @@ mod tests {
     }
 
     /// The app and a host talk over a real local connection: each has to
-    /// prove it knows the token, tab lists reach the app, commands reach the
-    /// host, and a stranger hears nothing.
+    /// prove it knows the token, tab lists reach the app, and a stranger
+    /// hears nothing.
     #[test]
     fn only_a_host_that_knows_the_token_is_heard() {
         let token = new_token();
@@ -397,11 +382,7 @@ mod tests {
             }
             _ => panic!("expected tabs"),
         }
-        send(&json!({"type": "activate", "id": 9})).unwrap();
-        let cmd: Value = serde_json::from_slice(&read_frame(&mut host).unwrap()).unwrap();
-        assert_eq!(cmd, json!({"type": "activate", "id": 9}));
         drop(host);
         assert!(matches!(got(&rx), Incoming::Extension(false)));
-        assert!(send(&json!({"type": "close", "id": 9})).is_err());
     }
 }

@@ -680,7 +680,7 @@ impl Live {
                     }
                     self.extension_connected = on;
                     if on {
-                        out.push(Notice::Toast("Firefox is connected: double-click a tab to switch to it".into()));
+                        out.push(Notice::Toast("Firefox is connected: tab panels follow it at once".into()));
                     } else {
                         if let Some(tabs) = self.extension.take() {
                             adopt(scene, &tabs, false);
@@ -1249,13 +1249,7 @@ fn firefox_bridge_end_to_end() {
     println!("tab panels after {:.1}s: {:?}", start.elapsed().as_secs_f64(), scene.panels.iter().map(|p| (p.source, &p.title)).collect::<Vec<_>>());
     assert!(live.extension_connected);
 
-    // Throwing a tab into the hole closes it: the command reaches Firefox.
-    crate::desktop::close(Source::Tab(42)).unwrap();
-    let cmd: serde_json::Value = serde_json::from_slice(&crate::ipc::read_frame(&mut to_firefox).unwrap()).unwrap();
-    assert_eq!(cmd, serde_json::json!({"type": "close", "id": 42}));
-    println!("Firefox was told: {cmd}");
-
-    // Firefox closes the tab; its panel fades away.
+    // A tab closes in Firefox; its panel fades away.
     let tabs = serde_json::json!({"type": "tabs", "tabs": [
         {"id": 41, "title": "First tab", "url": "https://one.example.org/", "lastAccessed": 2}
     ]});
@@ -1271,9 +1265,13 @@ fn firefox_bridge_end_to_end() {
     }
     println!("closed tab's panel gone after {:.1}s", start.elapsed().as_secs_f64());
 
-    // Firefox quits: the host exits and the app notices.
+    // Firefox quits: the host exits and the app notices. The host never
+    // said a word to Firefox.
     drop(from_firefox);
     assert!(host.wait().unwrap().success());
+    let mut said = Vec::new();
+    std::io::Read::read_to_end(&mut to_firefox, &mut said).unwrap();
+    assert!(said.is_empty(), "the host wrote to Firefox");
     let start = Instant::now();
     while live.extension_connected {
         assert!(start.elapsed() < Duration::from_secs(5), "the app did not notice");

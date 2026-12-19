@@ -19,8 +19,6 @@ use std::time::Instant;
 #[cfg(windows)]
 #[path = "capture_win.rs"]
 mod win;
-#[cfg(windows)]
-pub use win::{allow_any_foreground, close_window, focus_window};
 
 /// An open window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,7 +50,7 @@ pub struct Tab {
 #[cfg(not(windows))]
 /// Runs a command, capturing stdout, killing it after `timeout`.
 /// Returns (exited successfully, stdout).
-pub(crate) fn run(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
+fn run(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -346,29 +344,6 @@ pub fn watch_windows(exclude_pid: u32, mut send: impl FnMut(Vec<WinInfo>) -> boo
         }
         std::thread::sleep(Duration::from_secs(2));
     }
-}
-
-#[cfg(not(windows))]
-fn niri_action(action: &str, id: u64) -> Result<(), String> {
-    let id = id.to_string();
-    match run(Command::new("niri").args(["msg", "action", action, "--id", &id]), Duration::from_secs(3)) {
-        Some((true, _)) => Ok(()),
-        Some((false, _)) => Err(format!("niri refused to {action} window {id}")),
-        None => Err("niri msg was not found".into()),
-    }
-}
-
-#[cfg(not(windows))]
-/// Brings a window into view and gives it the keyboard.
-pub fn focus_window(id: u64) -> Result<(), String> {
-    niri_action("focus-window", id)
-}
-
-#[cfg(not(windows))]
-/// Asks a window to close, as its close button does: the app may still ask
-/// about unsaved work.
-pub fn close_window(id: u64) -> Result<(), String> {
-    niri_action("close-window", id)
 }
 
 #[cfg(not(windows))]

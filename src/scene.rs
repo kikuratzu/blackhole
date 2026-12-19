@@ -58,7 +58,7 @@ pub enum Kind {
     Tab,
 }
 
-/// What a panel shows, so it can be kept up to date, focused or closed.
+/// What a panel shows, so it can be kept up to date.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Source {
     /// A picture only: the demo panels.
@@ -67,8 +67,8 @@ pub enum Source {
     Window(u64),
     /// A Firefox tab, by the extension's tab id.
     Tab(u64),
-    /// A Firefox tab read from the session file (by a key made from its
-    /// title and site): followed, but it cannot be switched to or closed.
+    /// A Firefox tab read from the session file, by a key made from its
+    /// title and site.
     Session(u64),
 }
 
@@ -89,10 +89,6 @@ pub enum Motion {
 pub struct PanelObj {
     pub kind: Kind,
     pub source: Source,
-    /// Let go by hand (dragged and released): only such a panel closes its
-    /// window when it falls in. Everything done to all panels at once (S, O,
-    /// R) clears it.
-    pub thrown: bool,
     pub layer: u32,
     pub uv_scale: [f32; 2],
     pub half: DVec2,
@@ -496,10 +492,6 @@ pub struct Scene {
     pub doppler_target: f32,
     pub auto_orbit: bool,
     pub events: Vec<String>,
-    /// Windows and tabs let go by hand that have crossed the horizon, with
-    /// their titles: the app closes them if `close_on_drop` is on.
-    pub swallowed: Vec<(Source, String)>,
-    pub close_on_drop: bool,
     /// Quasar mode: the hole feeds hard, the disk blazes and jets fire.
     pub quasar: bool,
     /// 0..1, how far the switch to quasar has gone (linear; eased on use).
@@ -529,8 +521,6 @@ impl Scene {
             doppler_target: 1.0,
             auto_orbit: true,
             events: Vec::new(),
-            swallowed: Vec::new(),
-            close_on_drop: false,
             quasar: false,
             quasar_mix: 0.0,
             jets: [JetEpisode::NONE; 3],
@@ -612,7 +602,6 @@ impl Scene {
         self.panels.push(PanelObj {
             kind: spec.kind,
             source: spec.source,
-            thrown: false,
             layer: spec.layer,
             uv_scale: spec.uv_scale,
             half: spec.half,
@@ -784,7 +773,6 @@ impl Scene {
                 continue;
             }
             p.gone = false;
-            p.thrown = false;
             p.stretch = 1.0;
             p.shrink = 1.0;
             if matches!(p.motion, Motion::Falling { .. }) || p.fade < 0.05 {
@@ -833,7 +821,6 @@ impl Scene {
             }
             let r = p.pos.length();
             let t = DVec3::Y.cross(p.pos).normalize_or(DVec3::X);
-            p.thrown = false;
             p.vel = t * circular_speed(r) * 0.35;
             p.motion = Motion::Free;
         }
@@ -847,7 +834,6 @@ impl Scene {
             }
             let r = p.pos.length().max(4.0);
             let t = DVec3::Y.cross(p.pos).normalize_or(DVec3::X);
-            p.thrown = false;
             p.vel = t * circular_speed(r);
             p.motion = Motion::Free;
         }
@@ -959,11 +945,9 @@ impl Scene {
                         p.fade = ((1.0 - e) as f32).powf(1.2);
                         if t >= 1.0 {
                             p.gone = true;
-                            // Already closed: nothing to bring back with R.
+                            // Its window or tab was closed (in its app): nothing to
+                            // bring back with R.
                             p.dead = p.leaving;
-                            if p.thrown && !p.leaving && p.source != Source::Static {
-                                self.swallowed.push((p.source, p.title.clone()));
-                            }
                             self.events.push(format!("“{}” crossed the event horizon", short(&p.title, 48)));
                         }
                         p.motion = Motion::Falling { t, r0 };
@@ -1253,29 +1237,18 @@ mod physics_tests {
     }
 
     #[test]
-    fn letting_go_of_everything_never_closes_windows() {
+    fn what_falls_in_is_only_hidden_and_comes_back_with_r() {
         let mut s = tests::demo_scene();
         for (i, p) in s.panels.iter_mut().enumerate() {
             p.source = Source::Window(i as u64);
         }
+        let n = s.panels.len();
         s.drop_all();
         run_until_gone(&mut s);
-        assert!(s.swallowed.is_empty());
-    }
-
-    #[test]
-    fn a_window_thrown_in_by_hand_is_swallowed() {
-        let mut s = tests::demo_scene();
-        s.panels.truncate(1);
-        let p = &mut s.panels[0];
-        p.source = Source::Window(7);
-        // As end_drag does for a slow release right by the hole.
-        p.thrown = true;
-        p.pos = DVec3::new(2.2, 0.0, 0.0);
-        p.motion = Motion::Parked { anchor: p.pos };
-        run_until_gone(&mut s);
-        assert_eq!(s.swallowed.len(), 1);
-        assert_eq!(s.swallowed[0].0, Source::Window(7));
+        assert!(s.reap().is_none(), "nothing is removed");
+        assert_eq!(s.panels.len(), n);
+        s.arrange();
+        assert!(s.panels.iter().all(|p| !p.gone));
     }
 }
 

@@ -1,7 +1,8 @@
-// Black hole: tells the Black hole app which tabs are open, and switches to
-// or closes a tab when the app asks. Everything stays on this computer: the
-// app is reached through Firefox's native messaging, which starts the
-// installed Black hole program and talks to it over a pipe.
+// Black hole: tells the Black hole app which tabs are open, the moment they
+// change. It only tells: it never opens, switches or closes a tab. Everything
+// stays on this computer: the app is reached through Firefox's native
+// messaging, which starts the installed Black hole program and talks to it
+// over a pipe.
 "use strict";
 
 const HOST = "blackhole";
@@ -21,7 +22,6 @@ function connect() {
     setTimeout(connect, RETRY_MS);
     return;
   }
-  port.onMessage.addListener(onCommand);
   port.onDisconnect.addListener(() => {
     port = null;
     setTimeout(connect, RETRY_MS);
@@ -53,23 +53,6 @@ async function sendTabs() {
 function tabsChanged() {
   if (sendTimer === null) {
     sendTimer = setTimeout(sendTabs, SETTLE_MS);
-  }
-}
-
-async function onCommand(msg) {
-  if (!msg || typeof msg.id !== "number") {
-    return;
-  }
-  try {
-    if (msg.type === "activate") {
-      const tab = await browser.tabs.update(msg.id, { active: true });
-      await browser.windows.update(tab.windowId, { focused: true });
-    } else if (msg.type === "close") {
-      await browser.tabs.remove(msg.id);
-    }
-  } catch (e) {
-    // The tab has gone already: the next list tells the app.
-    tabsChanged();
   }
 }
 

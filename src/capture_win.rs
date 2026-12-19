@@ -19,8 +19,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    ASFW_ANY, AllowSetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    WS_EX_TOOLWINDOW,
 };
 
 /// PrintWindow flag: also capture content drawn with DirectX (Windows 8.1+).
@@ -188,45 +188,4 @@ pub fn grab_window(id: u64) -> Option<RgbaImage> {
         return None;
     }
     grab(hwnd)
-}
-
-fn live(id: u64) -> Result<HWND, String> {
-    let hwnd = id as usize as HWND;
-    if unsafe { IsWindow(hwnd) } == 0 {
-        return Err("that window is already closed".into());
-    }
-    Ok(hwnd)
-}
-
-/// Brings a window to the front (restoring it if minimised).
-pub fn focus_window(id: u64) -> Result<(), String> {
-    let hwnd = live(id)?;
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        // Allowed: this program has the foreground, as it was just clicked.
-        if SetForegroundWindow(hwnd) == 0 {
-            return Err("Windows did not let the window come to the front".into());
-        }
-    }
-    Ok(())
-}
-
-/// Asks a window to close, as its close button does: the app may still ask
-/// about unsaved work.
-pub fn close_window(id: u64) -> Result<(), String> {
-    let hwnd = live(id)?;
-    if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
-        return Err("could not ask the window to close".into());
-    }
-    Ok(())
-}
-
-/// Lets another program (the browser, asked to show a tab) come to the
-/// front: this one has the foreground, as it was just clicked.
-pub fn allow_any_foreground() {
-    unsafe {
-        AllowSetForegroundWindow(ASFW_ANY);
-    }
 }

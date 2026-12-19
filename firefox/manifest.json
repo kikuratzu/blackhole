@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Black hole",
-  "version": "1.0",
-  "description": "Shows your open tabs around the Black hole app, and lets it switch to a tab or close it.",
+  "version": "1.1",
+  "description": "Shows your open tabs around the Black hole app.",
   "icons": {
     "48": "icon-48.png",
     "96": "icon-96.png"

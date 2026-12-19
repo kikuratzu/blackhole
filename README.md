@@ -43,8 +43,11 @@ menu (Windows: Start menu and desktop shortcuts). `--uninstall` removes them
 again.
 
 Add `--demo` to use sample panels instead of your real windows and tabs,
-`--quasar` to start as a quasar, `--cinema` to start in cinema mode, or
-`--close-on-drop` to start with X on.
+`--quasar` to start as a quasar, or `--cinema` to start in cinema mode.
+
+The panels are pictures: moving one, or throwing it into the hole, never
+touches the window or tab it shows. What falls in is only hidden (R brings it
+back).
 
 Window capture works on Windows and on Linux with the niri compositor; on
 other systems the demo panels are shown. Firefox tabs are read from Firefox's
@@ -59,10 +62,10 @@ pictures of everything. On Windows the pictures refresh on their own.
 ## Firefox tabs
 
 Without help, tabs are read from Firefox's session file, which Firefox saves
-every 15 seconds or so: the panels follow your tabs, but cannot switch to a
-tab or close one. With the Black hole Firefox extension (in the `firefox`
-folder) the tab panels follow Firefox at once, double-clicking one switches
-Firefox to that tab, and with X on, throwing one into the hole closes it.
+every 15 seconds or so, so the tab panels follow your tabs with a delay. With
+the Black hole Firefox extension (in the `firefox` folder) they follow Firefox
+at once. The extension only tells the app which tabs are open: it never
+opens, switches or closes a tab.
 
 1. Install the app once with `--install` (see above). This also lets Firefox
    start it for the extension, and writes the extension, ready to add, to
@@ -92,8 +95,6 @@ Press **H** in the app for the full list.
 |---|---|
 | Drag a window or tab | move it (scroll while dragging: push away / pull closer) |
 | Release while moving | throw it: orbit or fall in |
-| Double-click a window or tab | switch to it (tabs need the Firefox extension) |
-| X | windows and tabs you throw in are closed for real (off at start) |
 | Drag empty space / right-drag | orbit the camera |
 | Scroll | zoom |
 | Space, + / - | pause, speed up / slow down time |

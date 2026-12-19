@@ -187,7 +187,7 @@ fn zip_stored(files: &[(&str, &[u8])]) -> Vec<u8> {
 fn native_manifest(exe: &Path) -> String {
     serde_json::json!({
         "name": "blackhole",
-        "description": "Black hole: lets the Firefox extension show and control tabs",
+        "description": "Black hole: lets the Firefox extension show your tabs",
         "path": exe.to_string_lossy(),
         "type": "stdio",
         "allowed_extensions": [EXTENSION_ID],
@@ -291,7 +291,7 @@ pub fn install() -> Result<String, String> {
     }
     done.push(format!("Firefox host: {}", manifest.display()));
     done.push(format!(
-        "Firefox extension: {}\n  (to let Black hole switch to and close tabs, add it to Firefox: see the README)",
+        "Firefox extension: {}\n  (to have tab panels follow Firefox at once, add it to Firefox: see the README)",
         xpi.display()
     ));
     Ok(done.join("\n"))

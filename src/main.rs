@@ -11,7 +11,6 @@ mod art;
 mod assets;
 mod capture;
 mod content;
-mod desktop;
 mod install;
 mod ipc;
 mod render;
@@ -56,7 +55,6 @@ struct Args {
     quasar: bool,
     switch: bool,
     cinema: bool,
-    close_on_drop: bool,
 }
 
 fn usage() -> ! {
@@ -70,8 +68,7 @@ fn usage() -> ! {
          --max-tabs N      at most N tabs (default 20)\n\
          --quality Q       fixed render scale 0.3..1 instead of automatic\n\
          --quasar          start as a quasar (press M to switch)\n\
-         --cinema          start in cinema mode, with widescreen bars (press L)\n\
-         --close-on-drop   windows you throw into the hole are closed for real (press X)\n\n\
+         --cinema          start in cinema mode, with widescreen bars (press L)\n\n\
          --install         copy the program to your user folder and add a shortcut that opens it\n\
          --uninstall       remove what --install added\n\n\
          offscreen (no window):\n\
@@ -112,7 +109,6 @@ impl Default for Args {
             quasar: false,
             switch: false,
             cinema: false,
-            close_on_drop: false,
         }
     }
 }
@@ -166,7 +162,6 @@ fn parse_args() -> Args {
             "--quasar" => a.quasar = true,
             "--switch" => a.switch = true,
             "--cinema" => a.cinema = true,
-            "--close-on-drop" => a.close_on_drop = true,
             "--steps" => {
                 let s = next(&mut i);
                 let v: Vec<f32> = s.split(',').map(|x| num(x.to_string()) as f32).collect();
@@ -368,9 +363,8 @@ struct Hud {
     cinema: bool,
 }
 
-const KEYS: [(&str, &str); 18] = [
+const KEYS: [(&str, &str); 16] = [
     ("Drag a window or tab", "move it (it is lensed too)"),
-    ("Double-click it", "switch to that window or tab"),
     ("Release while moving", "throw it: orbit or fall in"),
     ("Scroll while dragging", "push it away / pull it closer"),
     ("Drag empty space / right-drag", "orbit the camera"),
@@ -381,7 +375,6 @@ const KEYS: [(&str, &str); 18] = [
     ("O", "put everything in orbit"),
     ("R", "reset the layout, bring lost ones back"),
     ("C", "capture again: fresh pictures of everything"),
-    ("X", "what you throw in is closed for real (on/off)"),
     ("M", "switch black hole / quasar"),
     ("D  ·  B  ·  A", "Doppler beaming · bloom · auto-orbit"),
     ("L", "cinema mode: widescreen, slow camera moves"),
@@ -516,8 +509,6 @@ struct Input {
     orbit: Option<DVec2>,
     drag: Option<Drag>,
     hover: Option<usize>,
-    /// The last left press on a panel: when, which, where (for double-clicks).
-    last_press: Option<(Instant, usize, DVec2)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -629,7 +620,6 @@ impl App {
         renderer.resize(config.width, config.height);
         let mut scene = Scene::new();
         scene.set_quasar_now(self.args.quasar);
-        scene.close_on_drop = self.args.close_on_drop;
         let live = content::Live::start(self.fonts.clone(), &self.args);
         let mut hud = Hud::new(config.width, config.height);
         hud.quasar = self.args.quasar;
@@ -740,10 +730,7 @@ impl ApplicationHandler for App {
                 r.last_input = Instant::now();
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
-                        if r.begin_drag() {
-                            r.check_double_click();
-                        } else {
-                            r.input.last_press = None;
+                        if !r.begin_drag() {
                             r.input.orbit = Some(r.input.cursor);
                         }
                     }
@@ -815,32 +802,6 @@ impl Running {
         true
     }
 
-    /// A second press on the same panel, soon and close to the first, opens
-    /// what it shows: the real window or tab comes to the front.
-    fn check_double_click(&mut self) {
-        let Some(idx) = self.input.drag.as_ref().map(|d| d.panel) else { return };
-        let now = Instant::now();
-        let cursor = self.input.cursor;
-        let double = matches!(self.input.last_press, Some((t, i, at))
-            if i == idx && now - t < Duration::from_millis(350) && at.distance(cursor) < 8.0);
-        if !double {
-            self.input.last_press = Some((now, idx, cursor));
-            return;
-        }
-        self.input.last_press = None;
-        let p = &self.scene.panels[idx];
-        let title = scene::short(&p.title, 48);
-        match desktop::focus(p.source, &p.title) {
-            Ok(()) => {
-                // Let go of it where it is, and step out of the way.
-                self.end_drag();
-                self.window.set_minimized(true);
-                self.hud.toast(format!("Opened “{title}”"));
-            }
-            Err(e) => self.hud.toast(e),
-        }
-    }
-
     fn end_drag(&mut self) {
         let Some(d) = self.input.drag.take() else { return };
         let Some(p) = self.scene.panels.get_mut(d.panel) else { return };
@@ -853,7 +814,6 @@ impl Running {
             .unwrap_or((t1, p1));
         let v_world = if t1 - t0 > 0.004 { (p1 - p0) / (t1 - t0) } else { DVec3::ZERO };
         let v = v_world / self.scene.time_scale.max(0.1);
-        p.thrown = true;
         if v.length() < 0.012 {
             p.vel = DVec3::ZERO;
             p.motion = Motion::Parked { anchor: p.pos };
@@ -924,14 +884,6 @@ impl Running {
                     "Black hole: feeding stops, the jets break off"
                 });
             }
-            (_, "x") if !repeat => {
-                self.scene.close_on_drop = !self.scene.close_on_drop;
-                self.hud.toast(if self.scene.close_on_drop {
-                    "The horizon closes the windows and tabs you throw in (apps still ask about unsaved work)"
-                } else {
-                    "The horizon only hides what you throw in"
-                });
-            }
             (_, "a") if !repeat => {
                 self.scene.auto_orbit = !self.scene.auto_orbit;
                 self.hud.toast(if self.scene.auto_orbit { "Auto-orbit on" } else { "Auto-orbit off" });
@@ -992,7 +944,6 @@ impl Running {
                 content::Notice::Replaced => {
                     self.input.drag = None;
                     self.input.hover = None;
-                    self.input.last_press = None;
                 }
             }
         }
@@ -1009,7 +960,6 @@ impl Running {
             None => {}
         }
         self.input.hover = self.input.hover.and_then(at);
-        self.input.last_press = self.input.last_press.and_then(|(t, i, p)| at(i).map(|i| (t, i, p)));
     }
 
     /// Automatic quality: keeps the GPU work per frame at a share of the
@@ -1151,17 +1101,6 @@ impl Running {
                 eprintln!("[debug] event: {e}");
             }
             self.hud.toast(e);
-        }
-        for (source, title) in self.scene.swallowed.drain(..) {
-            if !self.scene.close_on_drop {
-                continue;
-            }
-            // niri can take a moment to answer: off the render thread.
-            std::thread::spawn(move || {
-                if let Err(e) = desktop::close(source) {
-                    eprintln!("blackhole: could not close “{title}”: {e}");
-                }
-            });
         }
 
         // Timing and automatic quality.
