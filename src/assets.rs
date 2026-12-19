@@ -163,42 +163,58 @@ fn cube_dir(face: usize, s: f32, t: f32) -> Vec3 {
     .normalize()
 }
 
-/// The Milky Way and a few nebulae, as HDR linear RGB radiance.
-fn nebula(d: Vec3) -> Vec3 {
+/// The Milky Way and a few nebulae, as HDR linear RGB radiance, and the
+/// share of the light of the stars behind that comes through its dust.
+fn nebula(d: Vec3) -> (Vec3, f32) {
     let n = BAND_N;
     let b = d.dot(n);
     let toward = Vec3::new(0.15, -0.05, 1.0);
     let gc = (toward - n * toward.dot(n)).normalize();
 
+    // The band follows its great circle, undulating a little; the clouds
+    // within it are bent further.
     let warp = Vec3::new(
         fbm(d * 2.6 + Vec3::splat(11.0), 4),
         fbm(d * 2.6 + Vec3::splat(23.0), 4),
         fbm(d * 2.6 + Vec3::splat(37.0), 4),
     ) - Vec3::splat(0.5);
-    let dw = d + warp * 0.32;
-    let bw = dw.dot(n);
+    let dw = d + warp * 0.14;
+    let bw = (d + warp * 0.08).dot(n);
 
-    let thin = (-(bw * bw) / 0.010).exp();
-    let wide = (-(bw * bw) / 0.080).exp();
-    let halo = (-(b * b) / 0.45).exp();
+    // Towards the centre of the galaxy the band swells into the bulge.
     let bulge = (-(1.0 - d.dot(gc)).max(0.0) * 3.2).exp();
+    let thick = 1.0 + 1.6 * bulge;
+    let thin = (-(bw * bw) / (0.0075 * thick * thick)).exp();
+    let wide = (-(bw * bw) / (0.06 * thick * thick)).exp();
+    let halo = (-(b * b) / 0.45).exp();
 
-    let clouds = fbm(dw * 6.5, 6);
-    let fine = fbm(dw * 21.0, 5);
-    let dust_n = fbm(dw * 8.5 + Vec3::splat(5.3), 6);
-    let dust = smoothstep(0.47, 0.70, dust_n) * (-(bw * bw) / 0.006).exp();
+    // Star clouds: the light of countless unresolved stars, clumped at
+    // three scales.
+    let c1 = fbm(dw * 7.0, 5);
+    let c2 = fbm(dw * 19.0, 4);
+    let c3 = fbm(dw * 47.0, 3);
+    let clouds = (0.2 + 1.7 * c1 * c1) * (0.55 + 0.9 * c2) * (0.7 + 0.6 * c3);
 
-    let stars = (0.35 + 1.3 * clouds * clouds) * (0.65 + 0.7 * fine);
-    let glow = (thin * 1.0 + wide * 0.28) * stars * (0.45 + 1.4 * bulge) + halo * 0.05;
-    let light = glow * (1.0 - 0.88 * dust);
+    // Dust: a rift of dark lanes down the middle of the band, wandering and
+    // broken, and thin filaments across it.
+    let off = (fbm(dw * 4.0 + Vec3::splat(3.3), 4) - 0.5) * 0.06;
+    let rift = (-((bw - off) * (bw - off)) / (0.0014 * thick)).exp();
+    let patchy = smoothstep(0.38, 0.6, fbm(dw * 11.0 + Vec3::splat(5.3), 5));
+    let ridge = 1.0 - (2.0 * fbm(dw * 13.0 + Vec3::splat(9.1), 5) - 1.0).abs();
+    let wisps = smoothstep(0.84, 1.0, ridge);
+    let dust = (rift * patchy + 0.35 * wisps * thin).min(1.0);
+    let clear = 1.0 - 0.85 * dust;
+
+    let glow = (thin * 1.15 + wide * 0.3) * clouds * (0.45 + 1.6 * bulge) + halo * 0.05;
+    let light = glow * clear;
 
     let warm = Vec3::new(1.0, 0.80, 0.58);
-    let cool = Vec3::new(0.62, 0.72, 1.0);
-    let tint = cool.lerp(warm, (0.25 + 0.75 * bulge).min(1.0) * (0.4 + 0.6 * thin));
-    let mut c = tint * light * 0.055;
+    let cool = Vec3::new(0.66, 0.76, 1.0);
+    let tint = cool.lerp(warm, (0.2 + 0.8 * bulge).min(1.0) * (0.35 + 0.65 * thin));
+    let mut c = tint * light * 0.05;
 
-    // Reddish dust glow along the lanes' edges.
-    c += Vec3::new(0.9, 0.45, 0.30) * dust * thin * 0.012 * (0.5 + bulge);
+    // Reddish light scattered by the dust at the lanes' edges.
+    c += Vec3::new(0.9, 0.45, 0.30) * (dust * (1.0 - dust)) * thin * 0.035 * (0.5 + bulge);
 
     // Emission nebulae.
     let neb: [(Vec3, f32, Vec3); 5] = [
@@ -218,7 +234,7 @@ fn nebula(d: Vec3) -> Vec3 {
         }
     }
 
-    c + Vec3::new(0.0012, 0.0016, 0.0028)
+    (c + Vec3::new(0.0012, 0.0016, 0.0028), clear)
 }
 
 fn to_f16_bytes(px: &[[f32; 4]]) -> Vec<u8> {
@@ -251,7 +267,8 @@ fn downsample_f32(src: &[[f32; 4]], w: u32, h: u32) -> (Vec<[f32; 4]>, u32, u32)
     (out, nw, nh)
 }
 
-/// Sky cube map: for each of the six faces, a full RGBA16F mip chain.
+/// Sky cube map: for each of the six faces, a full RGBA16F mip chain (alpha:
+/// how much starlight comes through the dust).
 pub fn nebula_cube(size: u32) -> Vec<Vec<MipLevel>> {
     (0..6usize)
         .into_par_iter()
@@ -261,8 +278,8 @@ pub fn nebula_cube(size: u32) -> Vec<Vec<MipLevel>> {
                 .map(|i| {
                     let (x, y) = (i % size, i / size);
                     let d = cube_dir(face, (x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32);
-                    let c = nebula(d);
-                    [c.x, c.y, c.z, 1.0]
+                    let (c, clear) = nebula(d);
+                    [c.x, c.y, c.z, clear]
                 })
                 .collect();
             let mut levels = Vec::new();

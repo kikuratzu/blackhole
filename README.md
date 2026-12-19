@@ -10,6 +10,12 @@ lanes of dust and a dusky haze at the rim, while narrow relativistic jets fire
 from its poles (brighter where they head towards you). Press M again and the
 jets break off and fly away while the disk shrinks back.
 
+It is filmed like a movie: the brightest light glows through the lens, with a
+film grade and grain, and behind the hole the Milky Way's star clouds and dust
+lanes are bent into rings around it. Press **L** for cinema mode: widescreen
+bars, and when you leave it alone the camera slowly rises, sinks and moves in
+and out as it circles.
+
 ## Run
 
 **Windows:** download `blackhole.exe` from the
@@ -25,8 +31,8 @@ cd blackhole
 cargo run --release
 ```
 
-Add `--demo` to use sample panels instead of your real windows and tabs, or
-`--quasar` to start as a quasar.
+Add `--demo` to use sample panels instead of your real windows and tabs,
+`--quasar` to start as a quasar, or `--cinema` to start in cinema mode.
 
 Window capture works on Windows and on Linux with the niri compositor; on
 other systems the demo panels are shown. Firefox tabs are read from Firefox's
@@ -46,4 +52,5 @@ Press **H** in the app for the full list.
 | S, O, R | drop everything, put everything in orbit, reset |
 | C | capture windows and tabs again |
 | M | switch black hole / quasar |
+| L | cinema mode: widescreen bars, slow camera moves |
 | F, H, Esc | fullscreen, help, quit |

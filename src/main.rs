@@ -53,6 +53,7 @@ struct Args {
     simulate: f64,
     quasar: bool,
     switch: bool,
+    cinema: bool,
 }
 
 fn usage() -> ! {
@@ -65,7 +66,8 @@ fn usage() -> ! {
          --max-windows N   at most N windows (default 10)\n\
          --max-tabs N      at most N tabs (default 20)\n\
          --quality Q       fixed render scale 0.3..1 instead of automatic\n\
-         --quasar          start as a quasar (press M to switch)\n\n\
+         --quasar          start as a quasar (press M to switch)\n\
+         --cinema          start in cinema mode, with widescreen bars (press L)\n\n\
          offscreen (no window):\n\
          --shot FILE.png   render one frame to a PNG (demo content unless --real)\n\
          --bench N         render N frames and report the time per frame\n\
@@ -102,6 +104,7 @@ fn parse_args() -> Args {
         simulate: 0.0,
         quasar: false,
         switch: false,
+        cinema: false,
     };
     let mut real = false;
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -149,6 +152,7 @@ fn parse_args() -> Args {
             "--simulate" => a.simulate = num(next(&mut i)),
             "--quasar" => a.quasar = true,
             "--switch" => a.switch = true,
+            "--cinema" => a.cinema = true,
             "--steps" => {
                 let s = next(&mut i);
                 let v: Vec<f32> = s.split(',').map(|x| num(x.to_string()) as f32).collect();
@@ -187,6 +191,10 @@ struct Look {
     jet_power: f32,
     grain: f32,
     vignette: f32,
+    /// Cinema mode: widescreen letterbox bars, which come in over
+    /// CINEMA_SECONDS (letterbox: how far, 0..1).
+    cinema: bool,
+    letterbox: f32,
     panel_gain: f32,
     flow_period: f32,
     steps: [f32; 4],
@@ -196,15 +204,17 @@ impl Default for Look {
     fn default() -> Self {
         Look {
             exposure: 1.0,
-            bloom: 0.06,
+            bloom: 0.12,
             bloom_on: true,
             star_gain: 1.6e-8,
             nebula_gain: 1.0,
             disk_gain: 2.6,
             t_peak: 5200.0,
             jet_power: 1.0,
-            grain: 0.012,
-            vignette: 0.25,
+            grain: 0.016,
+            vignette: 0.3,
+            cinema: false,
+            letterbox: 0.0,
             panel_gain: 1.0,
             flow_period: 80.0,
             steps: [scene::H_MIN as f32, scene::H_COEF as f32, scene::H_MAX as f32, scene::STEP_K as f32],
@@ -214,6 +224,10 @@ impl Default for Look {
 
 /// Speed of the jets' plasma pattern (units of c): knots stream outwards.
 const JET_FLOW: f32 = 0.95;
+/// Cinema mode's frame: the anamorphic widescreen ratio.
+const CINEMA_ASPECT: f64 = 2.39;
+/// Seconds its bars take to come in or go.
+const CINEMA_SECONDS: f64 = 0.9;
 
 #[allow(clippy::too_many_arguments)]
 fn make_globals(
@@ -275,7 +289,16 @@ fn make_globals(
             (scene.time * scene::QDISK_PATTERN).rem_euclid(std::f64::consts::TAU) as f32,
             q,
         ],
+        cine: [letterbox_bar(full, look.letterbox) as f32, 0.0, 0.0, 0.0],
     }
+}
+
+/// Height of each letterbox bar (pixels) with the bars `amount` of the way in.
+fn letterbox_bar(full: (u32, u32), amount: f32) -> f64 {
+    let (w, h) = (full.0 as f64, full.1 as f64);
+    let t = amount.clamp(0.0, 1.0) as f64;
+    let ease = t * t * (3.0 - 2.0 * t);
+    (0.5 * (h - w / CINEMA_ASPECT)).max(0.0) * ease
 }
 
 // ---------------------------------------------------------------- content
@@ -440,9 +463,11 @@ struct Hud {
     stats_text: String,
     /// The help's title follows the mode.
     quasar: bool,
+    /// No hint line in cinema mode.
+    cinema: bool,
 }
 
-const KEYS: [(&str, &str); 15] = [
+const KEYS: [(&str, &str); 16] = [
     ("Drag a window or tab", "move it (it is lensed too)"),
     ("Release while moving", "throw it: orbit or fall in"),
     ("Scroll while dragging", "push it away / pull it closer"),
@@ -456,6 +481,7 @@ const KEYS: [(&str, &str); 15] = [
     ("C", "capture windows and tabs again"),
     ("M", "switch black hole / quasar"),
     ("D  ·  B  ·  A", "Doppler beaming · bloom · auto-orbit"),
+    ("L", "cinema mode: widescreen, slow camera moves"),
     ("Tab  ·  I", "render quality · stats"),
     ("F  ·  H  ·  Esc", "fullscreen · this help · quit"),
 ];
@@ -471,6 +497,7 @@ impl Hud {
             toasts: Vec::new(),
             stats_text: String::new(),
             quasar: false,
+            cinema: false,
         }
     }
 
@@ -557,7 +584,7 @@ impl Hud {
                 art::draw_text(&mut self.img, reg, &d, x0 + pw * 0.46, yy, 16.0 * ui, [222, 227, 237, 255]);
                 yy += row;
             }
-        } else {
+        } else if !self.cinema {
             let hint = "H  help   ·   drag windows and tabs   ·   right-drag  orbit   ·   scroll  zoom";
             let size = 14.0 * ui;
             let tw = art::text_width(reg, hint, size);
@@ -624,6 +651,8 @@ struct Running {
     last: Instant,
     last_input: Instant,
     frame: u64,
+    /// Seconds of cinema mode's camera drift so far.
+    drift: f64,
     cursor_icon: CursorIcon,
 }
 
@@ -697,6 +726,7 @@ impl App {
         let loader = Some(spawn_loader(self.fonts.clone(), self.args.clone()));
         let mut hud = Hud::new(config.width, config.height);
         hud.quasar = self.args.quasar;
+        hud.cinema = self.args.cinema;
         hud.status = Some("Starting…".into());
         if let Some(info) = Some(adapter.get_info()) {
             hud.stats_text = format!("{} · {:?}", info.name, info.backend);
@@ -717,7 +747,7 @@ impl App {
             config,
             renderer,
             scene,
-            look: Look::default(),
+            look: Look { cinema: self.args.cinema, ..Look::default() },
             loader,
             hud,
             input: Input::default(),
@@ -738,6 +768,7 @@ impl App {
             last: now,
             last_input: now,
             frame: 0,
+            drift: 0.0,
             cursor_icon: CursorIcon::Default,
         })
     }
@@ -964,6 +995,12 @@ impl Running {
                 self.scene.auto_orbit = !self.scene.auto_orbit;
                 self.hud.toast(if self.scene.auto_orbit { "Auto-orbit on" } else { "Auto-orbit off" });
             }
+            (_, "l") if !repeat => {
+                self.look.cinema = !self.look.cinema;
+                self.hud.cinema = self.look.cinema;
+                self.hud.dirty = true;
+                self.hud.toast(if self.look.cinema { "Cinema mode on" } else { "Cinema mode off" });
+            }
             (_, "b") if !repeat => {
                 self.look.bloom_on = !self.look.bloom_on;
                 self.hud.toast(if self.look.bloom_on { "Bloom on" } else { "Bloom off" });
@@ -1085,9 +1122,19 @@ impl Running {
         let idle = self.last_input.elapsed().as_secs_f64() > 6.0;
         if self.scene.auto_orbit && idle && self.input.drag.is_none() && self.input.orbit.is_none() {
             self.scene.cam.t_yaw += dt * 0.035;
+            // In cinema mode it also rises and sinks (6 degrees either way,
+            // over 70 s) and moves in and out (11%, over 114 s), like a crane.
+            if self.look.cinema {
+                self.drift += dt;
+                self.scene.cam.t_pitch += dt * 0.0098 * (self.drift * 0.09).cos();
+                self.scene.cam.t_dist *= (dt * 0.006 * (self.drift * 0.055).cos()).exp();
+            }
         }
 
         self.scene.update(dt);
+        let step = (dt / CINEMA_SECONDS) as f32;
+        let target = if self.look.cinema { 1.0 } else { 0.0 };
+        self.look.letterbox += (target - self.look.letterbox).clamp(-step, step);
         let b = self.scene.cam.basis(self.aspect());
         let esc = self.scene.escape_u(&b);
 
@@ -1310,6 +1357,7 @@ fn offscreen(a: &Args, fonts: &Fonts) {
 
     let mut hud = Hud::new(w, h);
     hud.quasar = scene.quasar;
+    hud.cinema = a.cinema;
     if a.hud {
         hud.help = true;
         hud.toast(note);
@@ -1343,6 +1391,10 @@ fn offscreen(a: &Args, fonts: &Fonts) {
         let mut look = Look::default();
         if let Some(s) = a.steps {
             look.steps = s;
+        }
+        if a.cinema {
+            look.cinema = true;
+            look.letterbox = 1.0;
         }
         let g = make_globals(&scene, &b, &look, (w, h), (tw, th), panels.len(), esc, i as f64 / 60.0, i as u64, true, a.hud);
         let start = Instant::now();

@@ -20,6 +20,7 @@ struct Globals {
     jet2: vec4<f32>,       // jet power (0 = none), flow speed, head glow; unused
     jet3: vec4<f32>,       // tail, head of the oldest jet episode; unused
     qdisk: vec4<f32>,      // quasar disk: lit out to (front), all disk light within, spiral pattern angle, quasar amount
+    cine: vec4<f32>,       // cinema mode: letterbox bar height (pixels); unused
 };
 
 struct Panel {

@@ -1,11 +1,13 @@
-// Pass 4: add bloom, expose, tone map (ACES fit), vignette, dither and
-// overlay the HUD.
+// Pass 4: the camera. Bloom, exposure, vignette, a film grade, tone mapping
+// (ACES fit), film grain and dither, letterbox bars, then the HUD on top.
 
 @group(0) @binding(0) var<uniform> G: Globals;
 @group(0) @binding(1) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(2) var bloom_tex: texture_2d<f32>;
 @group(0) @binding(3) var hud_tex: texture_2d<f32>;
 @group(0) @binding(4) var samp: sampler;
+
+const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 // Stephen Hill's fit of the ACES reference rendering transform.
 fn aces(x: vec3<f32>) -> vec3<f32> {
@@ -38,19 +40,28 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_final(in: VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.pos.xy);
-    let hdr = textureLoad(hdr_tex, px, 0).rgb;
-    let bloom = textureSampleLevel(bloom_tex, samp, in.uv, 0.0).rgb;
-    var c = hdr + bloom * G.look.y;
-    c *= G.look.x;
-    let p = in.uv - 0.5;
-    c *= max(1.0 - G.post.y * dot(p, p) * 1.6, 0.0);
-    c = aces(max(c, vec3<f32>(0.0)));
-    var o = to_srgb(c);
+    var o = vec3<f32>(0.0);
+    // Letterbox bars (cinema mode) stay black.
+    if (abs(in.pos.y - 0.5 * G.res.y) < 0.5 * G.res.y - G.cine.x) {
+        let bloom = textureSampleLevel(bloom_tex, samp, in.uv, 0.0).rgb;
+        var c = textureLoad(hdr_tex, px, 0).rgb + bloom * G.look.y;
+        c *= G.look.x;
+        let p = in.uv - 0.5;
+        c *= max(1.0 - G.post.y * dot(p, p) * 1.6, 0.0);
 
-    // Triangular dither against banding in the dark sky, plus faint grain.
-    let n = hash4(vec4<u32>(u32(px.x), u32(px.y), u32(G.extra.w), 7u));
-    o += vec3<f32>((n.x + n.y - 1.0) / 255.0);
-    o += vec3<f32>((n.z - 0.5) * G.post.x);
+        // Grade: shadows a little cooler, highlights a little warmer.
+        let l = dot(c, LUMA);
+        c *= mix(vec3<f32>(0.93, 1.0, 1.11), vec3<f32>(1.05, 1.0, 0.93), l / (l + 0.3));
+
+        o = to_srgb(aces(max(c, vec3<f32>(0.0))));
+
+        // Film grain, strongest in the midtones, and a triangular dither
+        // against banding in the dark sky.
+        let n = hash4(vec4<u32>(u32(px.x), u32(px.y), u32(G.extra.w), 7u));
+        let y = dot(o, LUMA);
+        o += vec3<f32>((n.z - 0.5) * G.post.x * (0.4 + 2.4 * y * (1.0 - y)));
+        o += vec3<f32>((n.x + n.y - 1.0) / 255.0);
+    }
 
     if (G.misc.x > 0.5) {
         let h = textureLoad(hud_tex, px, 0);

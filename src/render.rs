@@ -33,6 +33,9 @@ pub struct Globals {
     /// Quasar disk: radius it is lit out to, radius of all disk light,
     /// angle of its spiral pattern, quasar amount.
     pub qdisk: [f32; 4],
+    /// Cinema mode: height of each letterbox bar (full-resolution pixels);
+    /// unused.
+    pub cine: [f32; 4],
 }
 
 /// The tracer variants (see Renderer::p_trace).
@@ -311,6 +314,20 @@ const RING_B: (f64, f64) = (2.56, 2.84);
 
 /// Trace-resolution rectangle holding the photon ring band, if the ring is
 /// thin enough on screen to need extra rays.
+/// Rows [y0, y1) of the output between the letterbox bars, and the rows of
+/// the trace that the composite pass reads for them.
+fn visible_rows(g: &Globals, h: u32, th: u32) -> ((u32, u32), (u32, u32)) {
+    let bar = (g.cine[0].max(0.0) as f64).min(h as f64 * 0.45);
+    if bar < 1.0 {
+        return ((0, h), (0, th));
+    }
+    let (y0, y1) = (bar.floor() as u32, (h as f64 - bar).ceil() as u32);
+    let s = th as f64 / h as f64;
+    let ty0 = ((y0 as f64 * s).floor() as u32).saturating_sub(2);
+    let ty1 = ((y1 as f64 * s).ceil() as u32 + 2).min(th);
+    ((y0, y1), (ty0, ty1))
+}
+
 fn ring_rect(g: &Globals, tw: u32, th: u32) -> Option<(u32, u32, u32, u32)> {
     use glam::DVec3;
     let v = |a: [f32; 4]| DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
@@ -519,7 +536,13 @@ impl Renderer {
         let bgl_bloom = bgl("bloom", &[uniform_entry(0), tex_entry(1, D::D2, true), sampler_entry(2)]);
         let bgl_final = bgl(
             "final",
-            &[uniform_entry(0), tex_entry(1, D::D2, false), tex_entry(2, D::D2, true), tex_entry(3, D::D2, false), sampler_entry(4)],
+            &[
+                uniform_entry(0),
+                tex_entry(1, D::D2, false),
+                tex_entry(2, D::D2, true),
+                tex_entry(3, D::D2, false),
+                sampler_entry(4),
+            ],
         );
 
         let m_trace = shader(&device, "trace", include_str!("shaders/trace.wgsl"));
@@ -816,7 +839,12 @@ impl Renderer {
         let s = self.sized.as_ref().expect("resize() before render()");
         let tw = (globals.res[2] as u32).clamp(1, s.w);
         let th = (globals.res[3] as u32).clamp(1, s.h);
-        let ring = ring_rect(globals, tw, th);
+        let ((vy0, vy1), (ty0, ty1)) = visible_rows(globals, s.h, th);
+        // The photon ring's extra rays, only between the letterbox bars.
+        let ring = ring_rect(globals, tw, th).and_then(|(x, y, w, h)| {
+            let (a, b) = (y.max(ty0), (y + h).min(ty1));
+            (b > a).then_some((x, a, w, b - a))
+        });
         let mut globals = *globals;
         globals.ring = [if ring.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -887,7 +915,7 @@ impl Renderer {
                 let x1 = x1.min(tw);
                 if x1 > x0 {
                     pass.set_pipeline(&self.p_trace[p]);
-                    pass.set_scissor_rect(x0, 0, x1 - x0, th);
+                    pass.set_scissor_rect(x0, ty0, x1 - x0, ty1 - ty0);
                     pass.draw(0..3, 0..1);
                 }
             }
@@ -913,6 +941,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.p_comp);
             pass.set_bind_group(0, &s.bg_comp, &[]);
+            pass.set_scissor_rect(0, vy0, s.w, vy1 - vy0);
             pass.draw(0..3, 0..1);
         }
         for i in 0..BLOOM_LEVELS {

@@ -104,7 +104,10 @@ fn star_layer(d: vec3<f32>, face: u32, fuv: vec2<f32>, jac: f32, fp: f32, dens: 
 }
 
 fn sky(d: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> vec3<f32> {
-    let neb = textureSampleGrad(nebula, samp_clamp, d, dx, dy).rgb * G.misc.y;
+    // The Milky Way's glow, and (alpha) how much of the light of the stars
+    // behind it comes through its dust.
+    let mw = textureSampleGrad(nebula, samp_clamp, d, dx, dy);
+    let neb = mw.rgb * G.misc.y;
     let fp = max(max(length(dx), length(dy)), 1e-6);
 
     let ad = abs(d);
@@ -131,7 +134,14 @@ fn sky(d: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> vec3<f32> {
     var st = star_layer(d, face, fuv, jac, fp, dens, 96.0, 0.7, 0.9, 11u);
     st += star_layer(d, face, fuv, jac, fp, dens, 40.0, 0.42, 3.6, 23u);
     st += star_layer(d, face, fuv, jac, fp, dens, 14.0, 0.36, 18.0, 35u);
-    return neb + st * G.look.z;
+    // The band's star clouds hold many more faint stars, the more the
+    // brighter they glow: a speckle that resolves the glow's grain.
+    let cloud = exp(-band * band * 30.0);
+    if (cloud > 0.02) {
+        let glow = dot(mw.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        st += star_layer(d, face, fuv, jac, fp, cloud, 128.0, 0.65, min(glow * 420.0, 9.0), 47u);
+    }
+    return neb + st * (mw.a * G.look.z);
 }
 
 fn shade_panel(idx: u32, uv: vec2<f32>, gz: f32, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
