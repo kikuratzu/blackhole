@@ -18,6 +18,7 @@ struct Globals {
     ring: vec4<f32>,       // x = 1 while the photon ring gets extra rays (set by the renderer)
     jet: vec4<f32>,        // quasar jets: tail, head of the current episode; tail, head of the last
     jet2: vec4<f32>,       // jet power (0 = none), flow speed, head glow, quasar amount 0..1
+    jet3: vec4<f32>,       // tail, head of the oldest jet episode; unused
 };
 
 struct Panel {

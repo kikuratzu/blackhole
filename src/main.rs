@@ -273,6 +273,7 @@ fn make_globals(
             if scene.jets[0].fed() { (1.0 - scene.jets[0].head() / scene::JET_LEN).clamp(0.0, 1.0) as f32 } else { 0.0 },
             q,
         ],
+        jet3: [scene.jets[2].tail() as f32, scene.jets[2].head() as f32, 0.0, 0.0],
     }
 }
 

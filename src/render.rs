@@ -28,6 +28,8 @@ pub struct Globals {
     pub jet: [f32; 4],
     /// Jet power (0 = none to draw), flow speed, head glow, quasar amount.
     pub jet2: [f32; 4],
+    /// (tail, head) of the oldest jet episode; unused.
+    pub jet3: [f32; 4],
 }
 
 #[repr(C)]

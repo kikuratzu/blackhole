@@ -266,14 +266,15 @@ fn gauss_int(k: f32, x0: f32, x1: f32) -> f32 {
     return 0.88622693 * (erf_approx(kk * x1) - erf_approx(kk * x0)) / kk;
 }
 
-// How much of the jet is lit at height y: between tail and head of either
+// How much of the jet is lit at height y: between tail and head of any
 // episode, with a hot working surface at the head while it is launched.
 fn jet_lit(y: f32) -> f32 {
     let a = smoothstep(G.jet.x, G.jet.x + 12.0, y) * (1.0 - smoothstep(G.jet.y - 14.0, G.jet.y, y));
     let b = smoothstep(G.jet.z, G.jet.z + 12.0, y) * (1.0 - smoothstep(G.jet.w - 14.0, G.jet.w, y));
+    let c = smoothstep(G.jet3.x, G.jet3.x + 12.0, y) * (1.0 - smoothstep(G.jet3.y - 14.0, G.jet3.y, y));
     let d = (y - G.jet.y + 9.0) / 8.0;
     let head = G.jet2.z * 3.5 * exp(-d * d);
-    return min(a + b, 1.0) * (1.0 + head);
+    return min(a + b + c, 1.0) * (1.0 + head);
 }
 
 // Jet light gathered along p0 + t d, t in [0, t_end] (d spans the whole

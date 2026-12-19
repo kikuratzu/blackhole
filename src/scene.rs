@@ -425,8 +425,9 @@ pub struct Scene {
     pub quasar: bool,
     /// 0..1, how far the switch to quasar has gone (linear; eased on use).
     pub quasar_mix: f64,
-    /// The current jet episode and the remnant of the previous one.
-    pub jets: [JetEpisode; 2],
+    /// Jet episodes, newest first: the current one and the remnants of
+    /// earlier ones still flying away.
+    pub jets: [JetEpisode; 3],
 }
 
 fn hash01(i: usize, salt: u64) -> f64 {
@@ -451,7 +452,7 @@ impl Scene {
             events: Vec::new(),
             quasar: false,
             quasar_mix: 0.0,
-            jets: [JetEpisode::NONE; 2],
+            jets: [JetEpisode::NONE; 3],
         }
     }
 
@@ -464,8 +465,10 @@ impl Scene {
         }
         self.quasar = on;
         if on {
+            // Older episodes move down; the oldest, if any still flies
+            // (only when switching back and forth fast), is far out by now.
             if self.jets[0].alive() {
-                self.jets[1] = self.jets[0];
+                self.jets.rotate_right(1);
             }
             self.jets[0] = JetEpisode::launch();
         } else if self.jets[0].fed() {
@@ -477,7 +480,7 @@ impl Scene {
     pub fn set_quasar_now(&mut self, on: bool) {
         self.quasar = on;
         self.quasar_mix = if on { 1.0 } else { 0.0 };
-        self.jets = [JetEpisode::NONE; 2];
+        self.jets = [JetEpisode::NONE; 3];
         if on {
             self.jets[0] = JetEpisode { age: 100.0, off_age: None };
         }
@@ -968,5 +971,50 @@ mod physics_tests {
         for (i, p) in s.panels.iter().enumerate() {
             println!("{:10} min r {:6.2} now r {:6.2}", p.title, min_r[i], p.pos.length());
         }
+    }
+}
+
+#[cfg(test)]
+mod quasar_tests {
+    use super::*;
+
+    #[test]
+    fn switching_fast_keeps_every_jet_episode_in_order() {
+        let mut s = Scene::new();
+        s.set_quasar_now(true);
+        assert!(s.jets[0].fed() && s.jets[0].head() >= JET_LEN);
+        // Off, on, off, on in quick succession: the current jets and two
+        // cut-off remnants flying away, newest innermost.
+        for on in [false, true, false, true] {
+            s.set_quasar(on);
+            s.update_quasar(0.3);
+        }
+        assert!(s.jets.iter().all(|j| j.alive()));
+        assert!(s.jets[0].fed() && !s.jets[1].fed() && !s.jets[2].fed());
+        assert!(s.jets[0].tail() < 0.0);
+        assert!(s.jets[0].head() <= s.jets[1].tail() && s.jets[1].tail() < s.jets[1].head());
+        assert!(s.jets[1].head() <= s.jets[2].tail() && s.jets[2].tail() < s.jets[2].head());
+        // Switched off, everything has flown away within seconds and the
+        // disk has cooled down.
+        s.set_quasar(false);
+        for _ in 0..60 {
+            s.update_quasar(0.1);
+        }
+        assert!(s.jets.iter().all(|j| !j.alive()));
+        assert_eq!(s.quasar_amount(), 0.0);
+    }
+
+    #[test]
+    fn jet_fronts_start_slow_and_reach_the_end() {
+        assert_eq!(jet_front(0.0), 0.0);
+        assert!(jet_front(0.25) < 2.0);
+        let mut t = 0.0;
+        let mut last = 0.0;
+        while jet_front(t) < JET_END {
+            t += 0.01;
+            assert!(jet_front(t) > last);
+            last = jet_front(t);
+        }
+        assert!((3.0..5.0).contains(&t), "jets reach their end after {t} s");
     }
 }
