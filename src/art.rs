@@ -320,7 +320,7 @@ pub fn hsv(h: f32, s: f32, v: f32) -> Rgba {
 pub const WIN_TEX: u32 = 1024;
 pub const CARD_W: u32 = 512;
 pub const CARD_H: u32 = 160;
-const TITLE_BAR: u32 = 44;
+pub const TITLE_BAR: u32 = 44;
 
 /// The size a screenshot is shown at inside a window panel.
 fn content_size(shot: &RgbaImage) -> (u32, u32) {
@@ -347,20 +347,7 @@ pub fn window_panel(fonts: &Fonts, shot: &RgbaImage, app_id: &str, title: &str) 
     let (cw, ch) = content_size(shot);
     let mut img = RgbaImage::from_pixel(cw, ch + TITLE_BAR, image::Rgba([12, 15, 22, 255]));
 
-    // Title bar.
-    fill_gradient_rect(&mut img, 0, 0, cw, TITLE_BAR, rgb(36, 41, 54), rgb(26, 30, 40));
-    fill_rect(&mut img, 0, TITLE_BAR as i32 - 1, cw as i32, TITLE_BAR as i32, rgb(52, 58, 74));
-    let dot = key_color(app_id);
-    fill_circle(&mut img, 24.0, TITLE_BAR as f32 * 0.5, 7.5, dot);
-    let label = if title.trim().is_empty() { app_id.to_string() } else { title.trim().to_string() };
-    let app = if app_id.is_empty() { String::new() } else { format!("{app_id}  ·  ") };
-    let app_w = text_width(&fonts.bold, &app, 20.0);
-    let mut x = 42.0;
-    if app_w < cw as f32 * 0.4 {
-        x += draw_text(&mut img, &fonts.bold, &app, x, 29.0, 20.0, rgb(150, 162, 186));
-    }
-    let t = ellipsize(&fonts.regular, &label, 20.0, cw as f32 - x - 16.0);
-    draw_text(&mut img, &fonts.regular, &t, x, 29.0, 20.0, rgb(232, 236, 244));
+    title_bar(fonts, &mut img, app_id, title, false);
 
     // Contents, composited over a dark backdrop where the window is translucent.
     let resized;
@@ -373,6 +360,39 @@ pub fn window_panel(fonts: &Fonts, shot: &RgbaImage, app_id: &str, title: &str) 
     for (x, y, p) in scaled.enumerate_pixels() {
         blend(&mut img, x as i32, (y + TITLE_BAR) as i32, p.0, 1.0);
     }
+    img
+}
+
+/// Draws a window's title bar across the top of `img`. A program inside the
+/// black hole that has the keyboard (`active`) gets a lit one.
+fn title_bar(fonts: &Fonts, img: &mut RgbaImage, app_id: &str, title: &str, active: bool) {
+    let cw = img.width();
+    let (top, bottom, line, app_c) = if active {
+        (rgb(52, 80, 132), rgb(36, 56, 100), rgb(104, 156, 236), rgb(176, 200, 240))
+    } else {
+        (rgb(36, 41, 54), rgb(26, 30, 40), rgb(52, 58, 74), rgb(150, 162, 186))
+    };
+    fill_gradient_rect(img, 0, 0, cw, TITLE_BAR, top, bottom);
+    fill_rect(img, 0, TITLE_BAR as i32 - 1, cw as i32, TITLE_BAR as i32, line);
+    let dot = key_color(app_id);
+    fill_circle(img, 24.0, TITLE_BAR as f32 * 0.5, 7.5, dot);
+    let label = if title.trim().is_empty() { app_id.to_string() } else { title.trim().to_string() };
+    let app = if app_id.is_empty() { String::new() } else { format!("{app_id}  ·  ") };
+    let app_w = text_width(&fonts.bold, &app, 20.0);
+    let mut x = 42.0;
+    if app_w < cw as f32 * 0.4 {
+        x += draw_text(img, &fonts.bold, &app, x, 29.0, 20.0, app_c);
+    }
+    let t = ellipsize(&fonts.regular, &label, 20.0, cw as f32 - x - 16.0);
+    draw_text(img, &fonts.regular, &t, x, 29.0, 20.0, rgb(232, 236, 244));
+}
+
+/// The title bar of a program running inside the black hole, `width`
+/// pixels wide and TITLE_BAR high, as RGBA8.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn app_title_bar(fonts: &Fonts, width: u32, app_id: &str, title: &str, active: bool) -> RgbaImage {
+    let mut img = RgbaImage::from_pixel(width.max(1), TITLE_BAR, image::Rgba([12, 15, 22, 255]));
+    title_bar(fonts, &mut img, app_id, title, active);
     img
 }
 

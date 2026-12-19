@@ -13,21 +13,34 @@ fn tap(uv: vec2<f32>) -> vec3<f32> {
     return textureSampleLevel(src, samp, uv, 0.0).rgb;
 }
 
+// From the HDR image: programs' windows (alpha below 1) do not glow.
+fn tap_hdr(uv: vec2<f32>) -> vec3<f32> {
+    let s = textureSampleLevel(src, samp, uv, 0.0);
+    return s.rgb * s.a;
+}
+
+fn tap_from(uv: vec2<f32>, hdr: bool) -> vec3<f32> {
+    if (hdr) {
+        return tap_hdr(uv);
+    }
+    return tap(uv);
+}
+
 fn down13(uv: vec2<f32>, karis: bool) -> vec3<f32> {
     let ts = 1.0 / vec2<f32>(textureDimensions(src, 0));
-    let a = tap(uv + ts * vec2<f32>(-2.0, -2.0));
-    let b = tap(uv + ts * vec2<f32>(0.0, -2.0));
-    let c = tap(uv + ts * vec2<f32>(2.0, -2.0));
-    let d = tap(uv + ts * vec2<f32>(-2.0, 0.0));
-    let e = tap(uv);
-    let f = tap(uv + ts * vec2<f32>(2.0, 0.0));
-    let g = tap(uv + ts * vec2<f32>(-2.0, 2.0));
-    let h = tap(uv + ts * vec2<f32>(0.0, 2.0));
-    let i = tap(uv + ts * vec2<f32>(2.0, 2.0));
-    let j = tap(uv + ts * vec2<f32>(-1.0, -1.0));
-    let k = tap(uv + ts * vec2<f32>(1.0, -1.0));
-    let l = tap(uv + ts * vec2<f32>(-1.0, 1.0));
-    let m = tap(uv + ts * vec2<f32>(1.0, 1.0));
+    let a = tap_from(uv + ts * vec2<f32>(-2.0, -2.0), karis);
+    let b = tap_from(uv + ts * vec2<f32>(0.0, -2.0), karis);
+    let c = tap_from(uv + ts * vec2<f32>(2.0, -2.0), karis);
+    let d = tap_from(uv + ts * vec2<f32>(-2.0, 0.0), karis);
+    let e = tap_from(uv, karis);
+    let f = tap_from(uv + ts * vec2<f32>(2.0, 0.0), karis);
+    let g = tap_from(uv + ts * vec2<f32>(-2.0, 2.0), karis);
+    let h = tap_from(uv + ts * vec2<f32>(0.0, 2.0), karis);
+    let i = tap_from(uv + ts * vec2<f32>(2.0, 2.0), karis);
+    let j = tap_from(uv + ts * vec2<f32>(-1.0, -1.0), karis);
+    let k = tap_from(uv + ts * vec2<f32>(1.0, -1.0), karis);
+    let l = tap_from(uv + ts * vec2<f32>(-1.0, 1.0), karis);
+    let m = tap_from(uv + ts * vec2<f32>(1.0, 1.0), karis);
     if (karis) {
         // Weight each group by 1/(1+luma) so single hot pixels can't flicker.
         let g0 = (j + k + l + m) * 0.25;

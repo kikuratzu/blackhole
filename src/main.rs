@@ -7,10 +7,12 @@
 //! this computer (captured through niri) and open Firefox tabs float around
 //! the hole as panels: drag them, throw them into orbit, or drop them in.
 
+mod apps;
 mod art;
 mod assets;
 mod capture;
 mod content;
+mod inside;
 mod install;
 mod ipc;
 mod render;
@@ -28,6 +30,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
+use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 // ---------------------------------------------------------------- options
@@ -55,6 +58,8 @@ struct Args {
     quasar: bool,
     switch: bool,
     cinema: bool,
+    /// Programs to start inside the black hole.
+    run: Vec<String>,
 }
 
 fn usage() -> ! {
@@ -68,7 +73,8 @@ fn usage() -> ! {
          --max-tabs N      at most N tabs (default 20)\n\
          --quality Q       fixed render scale 0.3..1 instead of automatic\n\
          --quasar          start as a quasar (press M to switch)\n\
-         --cinema          start in cinema mode, with widescreen bars (press L)\n\n\
+         --cinema          start in cinema mode, with widescreen bars (press L)\n\
+         --run \"CMD\"       start a program inside the black hole (more than once for more)\n\n\
          --install         copy the program to your user folder and add a shortcut that opens it\n\
          --uninstall       remove what --install added\n\n\
          offscreen (no window):\n\
@@ -80,7 +86,8 @@ fn usage() -> ! {
          --hud             draw the help overlay in --shot\n\
          --real            use real windows and tabs in --shot / --bench\n\
          --simulate S      run the simulation S seconds before the --shot\n\
-         --switch          switch black hole / quasar as the simulation starts"
+         --switch          switch black hole / quasar as the simulation starts\n\
+         --run \"CMD\"       with --shot: wait for the program's window and show it"
     );
     std::process::exit(0)
 }
@@ -109,6 +116,7 @@ impl Default for Args {
             quasar: false,
             switch: false,
             cinema: false,
+            run: Vec::new(),
         }
     }
 }
@@ -162,6 +170,7 @@ fn parse_args() -> Args {
             "--quasar" => a.quasar = true,
             "--switch" => a.switch = true,
             "--cinema" => a.cinema = true,
+            "--run" => a.run.push(next(&mut i)),
             "--steps" => {
                 let s = next(&mut i);
                 let v: Vec<f32> = s.split(',').map(|x| num(x.to_string()) as f32).collect();
@@ -337,7 +346,7 @@ fn dbg_stage(what: &str) {
     }
 }
 
-fn debug() -> bool {
+pub(crate) fn debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BLACKHOLE_DEBUG").is_some())
 }
@@ -361,14 +370,18 @@ struct Hud {
     quasar: bool,
     /// No hint line in cinema mode.
     cinema: bool,
+    /// The WAYLAND_DISPLAY of programs inside, for the help.
+    inside: Option<String>,
 }
 
-const KEYS: [(&str, &str); 16] = [
+const KEYS: [(&str, &str); 18] = [
     ("Drag a window or tab", "move it (it is lensed too)"),
     ("Release while moving", "throw it: orbit or fall in"),
     ("Scroll while dragging", "push it away / pull it closer"),
     ("Drag empty space / right-drag", "orbit the camera"),
     ("Scroll", "zoom"),
+    ("T  ·  W", "a terminal · Firefox, running inside"),
+    ("Click into a program", "use it; click empty space to stop"),
     ("Space", "pause time"),
     ("+  /  -", "speed up / slow down time"),
     ("S", "let go of everything (it falls in)"),
@@ -394,6 +407,7 @@ impl Hud {
             stats_text: String::new(),
             quasar: false,
             cinema: false,
+            inside: None,
         }
     }
 
@@ -454,7 +468,8 @@ impl Hud {
         if self.help {
             let pw = (640.0 * ui).min(w - 40.0);
             let row = 31.0 * ui;
-            let ph = 120.0 * ui + row * KEYS.len() as f32;
+            let foot = if self.inside.is_some() { row } else { 0.0 };
+            let ph = 120.0 * ui + row * KEYS.len() as f32 + foot;
             let (x0, y0) = ((w - pw) * 0.5, ((h - ph) * 0.5).max(10.0));
             art::fill_round_rect(&mut self.img, x0, y0, x0 + pw, y0 + ph, 22.0 * ui, [12, 14, 21, 225]);
             let (title, line) = if self.quasar {
@@ -480,8 +495,13 @@ impl Hud {
                 art::draw_text(&mut self.img, reg, &d, x0 + pw * 0.46, yy, 16.0 * ui, [222, 227, 237, 255]);
                 yy += row;
             }
+            if let Some(socket) = &self.inside {
+                let line = format!("Programs started with WAYLAND_DISPLAY={socket} run inside too.");
+                let line = art::ellipsize(reg, &line, 14.0 * ui, pw - 64.0 * ui);
+                art::draw_text(&mut self.img, reg, &line, x0 + 32.0 * ui, yy + 4.0 * ui, 14.0 * ui, [150, 160, 182, 255]);
+            }
         } else if !self.cinema {
-            let hint = "H  help   ·   drag windows and tabs   ·   right-drag  orbit   ·   scroll  zoom";
+            let hint = "H  help   ·   T  terminal   ·   drag windows and tabs   ·   right-drag  orbit   ·   scroll  zoom";
             let size = 14.0 * ui;
             let tw = art::text_width(reg, hint, size);
             let y1 = h - 18.0 * ui;
@@ -550,6 +570,9 @@ struct Running {
     /// Seconds of cinema mode's camera drift so far.
     drift: f64,
     cursor_icon: CursorIcon,
+    cursor_visible: bool,
+    /// Programs running inside the black hole.
+    apps: apps::Apps,
 }
 
 struct App {
@@ -625,6 +648,13 @@ impl App {
         hud.quasar = self.args.quasar;
         hud.cinema = self.args.cinema;
         hud.status = Some("Starting…".into());
+        let mut apps = apps::Apps::start(self.fonts.clone());
+        hud.inside = apps.socket().map(str::to_string);
+        for line in &self.args.run {
+            if let Err(e) = apps.launch(line) {
+                hud.toast(e);
+            }
+        }
         if let Some(info) = Some(adapter.get_info()) {
             hud.stats_text = format!("{} · {:?}", info.name, info.backend);
         }
@@ -667,6 +697,8 @@ impl App {
             frame: 0,
             drift: 0.0,
             cursor_icon: CursorIcon::Default,
+            cursor_visible: true,
+            apps,
         })
     }
 }
@@ -693,7 +725,8 @@ impl ApplicationHandler for App {
         let fonts = self.fonts.clone();
         let Some(r) = self.run.as_mut() else { return };
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => r.quit(el),
+            WindowEvent::Focused(on) => r.apps.window_focus(on),
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     r.config.width = size.width;
@@ -728,8 +761,22 @@ impl ApplicationHandler for App {
                     eprintln!("[debug] mouse {button:?} {state:?} at {:.0},{:.0}", r.input.cursor.x, r.input.cursor.y);
                 }
                 r.last_input = Instant::now();
+                let code = apps::button_code(button);
+                // A program's, if pressed on its contents (it is told where
+                // the pointer is right now first).
+                if state == ElementState::Pressed {
+                    r.track_pointer();
+                    if r.apps.press(code) {
+                        return;
+                    }
+                } else if r.apps.release(code) {
+                    return;
+                }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
+                        // A program's title bar gives it the keyboard; any
+                        // other click gives it back to the black hole.
+                        r.apps.set_focus(r.apps.on_bar());
                         if !r.begin_drag() {
                             r.input.orbit = Some(r.input.cursor);
                         }
@@ -747,6 +794,21 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 r.last_input = Instant::now();
+                // On a program: it scrolls (Wayland's way round: positive is
+                // down; 15 pixels and 120 steps a notch).
+                let (dx, dy, steps) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        let (x, y) = (-x as f64, -y as f64);
+                        (x * 15.0, y * 15.0, Some(((x * 120.0).round() as i32, (y * 120.0).round() as i32)))
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let k = r.window.scale_factor();
+                        (-p.x / k, -p.y / k, None)
+                    }
+                };
+                if r.input.drag.is_none() && r.apps.scroll(dx, dy, steps) {
+                    return;
+                }
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y as f64,
                     MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
@@ -757,12 +819,17 @@ impl ApplicationHandler for App {
                     r.scene.cam.t_dist *= (-y * 0.1).exp();
                 }
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, repeat, .. }, .. } => {
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key, logical_key, state, repeat, .. }, .. } => {
                 r.last_input = Instant::now();
                 if debug() {
-                    eprintln!("[debug] key {logical_key:?}");
+                    eprintln!("[debug] key {logical_key:?} {state:?}");
                 }
-                r.key(el, &logical_key, repeat);
+                let pressed = state == ElementState::Pressed;
+                // While a program has the keyboard, keys are its.
+                let typing = physical_key.to_scancode().is_some_and(|code| r.apps.key(code, pressed, repeat));
+                if pressed && !typing {
+                    r.key(el, &logical_key, repeat);
+                }
             }
             _ => {}
         }
@@ -770,6 +837,39 @@ impl ApplicationHandler for App {
 }
 
 impl Running {
+    /// Quits, unless programs are running inside: closing the black hole
+    /// closes them, so the first time only says so.
+    fn quit(&mut self, el: &ActiveEventLoop) {
+        if self.apps.may_quit() {
+            el.exit();
+        } else {
+            let n = self.apps.open();
+            self.hud.toast(format!(
+                "{n} program window{} open inside: quitting closes {}. Again to quit",
+                if n == 1 { " is" } else { "s are" },
+                if n == 1 { "it" } else { "them" }
+            ));
+        }
+    }
+
+    /// The panel under the pointer, and the point of it there.
+    fn pointer_target(&self, b: &scene::Basis, esc: f64, map: &[usize], geoms: &[scene::Geom]) -> Option<(usize, f64, f64)> {
+        if self.input.drag.is_some() || self.input.orbit.is_some() || !self.input.inside {
+            return None;
+        }
+        scene::pick(b.pos, b.ray(self.ndc(self.input.cursor)), esc, geoms).map(|h| (map[h.index], h.a, h.b))
+    }
+
+    /// Tells the programs where the pointer is now (before a click).
+    fn track_pointer(&mut self) {
+        let b = self.scene.cam.basis(self.aspect());
+        let esc = self.scene.escape_u(&b);
+        let (_, map, geoms) = self.scene.build(&b);
+        let over = self.pointer_target(&b, esc, &map, &geoms);
+        let ray = b.ray(self.ndc(self.input.cursor));
+        self.apps.track(&self.scene, &b, esc, ray, over);
+    }
+
     fn aspect(&self) -> f64 {
         self.config.width as f64 / self.config.height.max(1) as f64
     }
@@ -829,15 +929,23 @@ impl Running {
             _ => String::new(),
         };
         match (key, ch.as_str()) {
-            (Key::Named(NamedKey::Escape), _) => {
+            (Key::Named(NamedKey::Escape), _) if !repeat => {
                 if self.hud.help {
                     self.hud.help = false;
                     self.hud.dirty = true;
                 } else {
-                    el.exit();
+                    self.quit(el);
                 }
             }
-            (_, "q") => el.exit(),
+            (_, "q") if !repeat => self.quit(el),
+            (_, "t") if !repeat => match self.apps.launch_terminal() {
+                Ok(name) => self.hud.toast(format!("Starting {name} inside: what you start from it opens here too")),
+                Err(e) => self.hud.toast(e),
+            },
+            (_, "w") if !repeat => match self.apps.launch_firefox() {
+                Ok(note) => self.hud.toast(note),
+                Err(e) => self.hud.toast(e),
+            },
             (Key::Named(NamedKey::F1), _) | (_, "h") | (_, "?") => {
                 self.hud.help = !self.hud.help;
                 self.hud.dirty = true;
@@ -1017,9 +1125,18 @@ impl Running {
         self.last = now;
         let t = self.start.elapsed().as_secs_f64();
         self.poll_live();
+        for note in self.apps.poll(&mut self.scene, &mut self.renderer) {
+            self.hud.toast(note);
+        }
+        // Where programs' windows show at their own size: one pixel of them
+        // on one of the screen (in logical pixels).
+        let logical_h = self.config.height as f64 / self.window.scale_factor().max(0.5);
+        self.scene.aspect = self.aspect();
+        self.scene.near = 6.4 / art::WIN_TEX as f64 * logical_h / (2.0 * (self.scene.cam.fov_y * 0.5).tan());
 
         // Camera drifts slowly round when left alone.
-        let idle = self.last_input.elapsed().as_secs_f64() > 6.0;
+        // Not while a program has the keyboard: its window would drift away.
+        let idle = self.last_input.elapsed().as_secs_f64() > 6.0 && !self.apps.typing();
         if self.scene.auto_orbit && idle && self.input.drag.is_none() && self.input.orbit.is_none() {
             self.scene.cam.t_yaw += dt * 0.035;
             // In cinema mode it also rises and sinks (6 degrees either way,
@@ -1064,12 +1181,12 @@ impl Running {
 
         let (panels, map, geoms) = self.scene.build(&b);
 
-        // Hover highlight and cursor shape.
-        let hover = if self.input.drag.is_none() && self.input.orbit.is_none() && self.input.inside {
-            scene::pick(b.pos, b.ray(self.ndc(self.input.cursor)), esc, &geoms).map(|h| map[h.index])
-        } else {
-            None
-        };
+        // Hover highlight and cursor shape; the pointer goes to the program
+        // it is on (no highlight there: it is being used).
+        let over = self.pointer_target(&b, esc, &map, &geoms);
+        self.apps.track(&self.scene, &b, esc, b.ray(self.ndc(self.input.cursor)), over);
+        let program = self.apps.pointer_shape();
+        let hover = over.map(|(i, _, _)| i).filter(|_| program.is_none());
         self.input.hover = hover;
         let dragging = self.input.drag.as_ref().map(|d| d.panel);
         for (i, p) in self.scene.panels.iter_mut().enumerate() {
@@ -1083,15 +1200,21 @@ impl Running {
             p.highlight += (target - p.highlight) * (1.0 - (-dt * 12.0).exp()) as f32;
         }
         let icon = if dragging.is_some() {
-            CursorIcon::Grabbing
+            Some(CursorIcon::Grabbing)
         } else if self.input.orbit.is_some() {
-            CursorIcon::AllScroll
+            Some(CursorIcon::AllScroll)
+        } else if let Some(shape) = program {
+            shape
         } else if hover.is_some() {
-            CursorIcon::Grab
+            Some(CursorIcon::Grab)
         } else {
-            CursorIcon::Default
+            Some(CursorIcon::Default)
         };
-        if icon != self.cursor_icon {
+        if icon.is_some() != self.cursor_visible {
+            self.cursor_visible = icon.is_some();
+            self.window.set_cursor_visible(self.cursor_visible);
+        }
+        if let Some(icon) = icon.filter(|&i| i != self.cursor_icon) {
             self.window.set_cursor(icon);
             self.cursor_icon = icon;
         }
@@ -1183,6 +1306,7 @@ impl Running {
         let encode_start = Instant::now();
         self.renderer.queue.present(frame);
         self.renderer.after_submit();
+        self.apps.frame(&self.scene);
         self.frame += 1;
         let cpu = (cpu_before + encode_start.elapsed()).as_secs_f32() * 1000.0;
         self.cpu_ms += (cpu - self.cpu_ms) * 0.1;
@@ -1215,7 +1339,44 @@ fn headless_renderer() -> Renderer {
     r
 }
 
-fn offscreen(a: &Args, fonts: &Fonts) {
+/// Starts the --run programs inside and waits until each has a window on a
+/// panel (and a moment more, for what they draw first), for a --shot.
+fn show_programs(a: &Args, r: &mut Renderer, scene: &mut Scene, fonts: &Arc<Fonts>) -> apps::Apps {
+    let mut apps = apps::Apps::start(fonts.clone());
+    for line in &a.run {
+        if let Err(e) = apps.launch(line) {
+            fatal(&e);
+        }
+    }
+    let (w, h) = a.size;
+    scene.aspect = w as f64 / h as f64;
+    scene.near = 6.4 / art::WIN_TEX as f64 * h as f64 / (2.0 * (scene.cam.fov_y * 0.5).tan());
+    let start = Instant::now();
+    let mut all_since = None;
+    while start.elapsed() < Duration::from_secs(40) {
+        for note in apps.poll(scene, r) {
+            eprintln!("{note}");
+        }
+        apps.frame(scene);
+        let shown = scene.panels.iter().filter(|p| p.is_app()).count();
+        if shown >= a.run.len() {
+            let since = *all_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(2500) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let shown = scene.panels.iter().filter(|p| p.is_app()).count();
+    eprintln!("{shown} program window(s) shown after {:.1}s", start.elapsed().as_secs_f64());
+    for p in scene.panels.iter_mut().filter(|p| p.is_app()) {
+        p.appear = 1.0;
+        p.fade = 1.0;
+    }
+    apps
+}
+
+fn offscreen(a: &Args, fonts: &Arc<Fonts>) {
     let mut r = headless_renderer();
     if a.bench.is_some() {
         r.enable_profiling();
@@ -1241,6 +1402,8 @@ fn offscreen(a: &Args, fonts: &Fonts) {
     eprintln!("content: {note}");
     content::install(&r, &mut scene, panels);
     scene.settle();
+    // Programs inside (they close when this returns).
+    let _apps = (!a.run.is_empty()).then(|| show_programs(a, &mut r, &mut scene, fonts));
     scene.time = a.time;
     scene.set_quasar_now(a.quasar);
     if a.switch {

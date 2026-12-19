@@ -30,7 +30,7 @@ struct Panel {
     d2: vec4<f32>,         // xyz dual vector giving local b in [-1, 1], w = half height
     vel: vec4<f32>,        // xyz velocity (units of c), w = highlight 0..1
     tex: vec4<f32>,        // uv extent x, uv extent y, texture layer, kind (0 window, 1 tab)
-    style: vec4<f32>,      // corner radius, fade 0..1, extra redshift factor, unused
+    style: vec4<f32>,      // corner radius, fade 0..1, extra redshift factor, 1 for a program's window (shown as drawn)
     ax: vec4<f32>,         // xyz half axis along local a
     ay: vec4<f32>,         // xyz half axis along local b
 };

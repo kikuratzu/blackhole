@@ -3,6 +3,7 @@
 
 use crate::assets::{self, MipLevel};
 use bytemuck::{Pod, Zeroable};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use wgpu::util::DeviceExt;
@@ -62,7 +63,7 @@ pub struct GpuPanel {
     pub ay: [f32; 4],
 }
 
-pub const WIN_LAYERS: u32 = 12;
+pub const WIN_LAYERS: u32 = 16;
 pub const CARD_LAYERS: u32 = 24;
 const MAX_PANELS: u64 = 32;
 const BLOOM_LEVELS: usize = 6;
@@ -109,6 +110,11 @@ pub struct Renderer {
     win_view: wgpu::TextureView,
     card_tex: wgpu::Texture,
     card_view: wgpu::TextureView,
+    /// Live panels (programs inside the black hole): their mip levels are
+    /// made on the GPU from each new picture.
+    p_mip: wgpu::RenderPipeline,
+    bgl_mip: wgpu::BindGroupLayout,
+    live_mips: HashMap<u32, LayerMips>,
     samp_clamp: wgpu::Sampler,
     samp_aniso: wgpu::Sampler,
     samp_repeat: wgpu::Sampler,
@@ -133,6 +139,13 @@ pub struct Renderer {
     /// Per-pass timestamps for --bench: query set, resolve and readback buffers.
     profile: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
     pub profile_ms: Vec<(String, f64)>,
+}
+
+/// One layer of the window texture, a view per mip level, and what reads
+/// each level to make the next.
+struct LayerMips {
+    levels: Vec<wgpu::TextureView>,
+    reads: Vec<wgpu::BindGroup>,
 }
 
 const PROFILE_PASSES: [&str; 5] = ["trace", "composite", "bloom down", "bloom up", "final"];
@@ -460,7 +473,8 @@ impl Renderer {
             WIN_LAYERS,
             mip_count(crate::art::WIN_TEX),
             wgpu::TextureFormat::Rgba8UnormSrgb,
-            tex_usage,
+            // Drawn into too: the mip levels of live panels.
+            tex_usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
         let card_tex = texture(
             &device,
@@ -549,6 +563,9 @@ impl Renderer {
         let m_comp = shader(&device, "composite", include_str!("shaders/composite.wgsl"));
         let m_bloom = shader(&device, "bloom", include_str!("shaders/bloom.wgsl"));
         let m_final = shader(&device, "final", include_str!("shaders/final.wgsl"));
+        let m_mip = shader(&device, "mip", include_str!("shaders/mip.wgsl"));
+        let bgl_mip = bgl("mip", &[tex_entry(0, D::D2, true), sampler_entry(1)]);
+        let p_mip = pipeline(&device, "mip", &bgl_mip, &m_mip, "fs_mip", &[target(wgpu::TextureFormat::Rgba8UnormSrgb)]);
 
         let variant = |v: usize| {
             let on = |b: bool| if b { 1.0 } else { 0.0 };
@@ -641,6 +658,9 @@ impl Renderer {
             card_view: view(&card_tex, Some(D::D2Array)),
             win_tex,
             card_tex,
+            p_mip,
+            bgl_mip,
+            live_mips: HashMap::new(),
             device,
             queue,
             encode_srgb,
@@ -806,6 +826,74 @@ impl Renderer {
         for (i, l) in levels.iter().enumerate().take(max_mips as usize) {
             write_level(&self.queue, tex, i as u32, layer, l, 4);
         }
+    }
+
+    /// Puts a live panel's new picture (RGBA8, sRGB, `width` × `height` from
+    /// the layer's top left) into `layer`, and makes its smaller mip levels
+    /// from it on the GPU.
+    pub fn upload_live(&mut self, layer: u32, width: u32, height: u32, rgba: &[u8]) {
+        let tex = &self.win_tex;
+        let (w, h) = (width.min(tex.width()), height.min(tex.height()));
+        if w == 0 || h == 0 || rgba.len() < (width * height * 4) as usize {
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let count = tex.mip_level_count();
+        let mips = self.live_mips.entry(layer).or_insert_with(|| {
+            let levels: Vec<wgpu::TextureView> = (0..count)
+                .map(|level| {
+                    tex.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("live panel level"),
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        base_array_layer: layer,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let reads = levels[..levels.len() - 1]
+                .iter()
+                .map(|v| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("live panel level"),
+                        layout: &self.bgl_mip,
+                        entries: &[res(0, tv(v)), res(1, wgpu::BindingResource::Sampler(&self.samp_clamp))],
+                    })
+                })
+                .collect();
+            LayerMips { levels, reads }
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("live mips") });
+        for level in 1..count {
+            let (lw, lh) = ((tex.width() >> level).max(1), (tex.height() >> level).max(1));
+            // Only the part the picture covers (and a texel to spare).
+            let (cw, ch) = (((w >> level) + 2).min(lw), ((h >> level) + 2).min(lh));
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("live mips"),
+                color_attachments: &[color_attachment(&mips.levels[level as usize], wgpu::LoadOp::Load)],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.p_mip);
+            pass.set_bind_group(0, &mips.reads[level as usize - 1], &[]);
+            pass.set_scissor_rect(0, 0, cw, ch);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
     }
 
     /// Uploads the HUD overlay (RGBA8, the size of the output).

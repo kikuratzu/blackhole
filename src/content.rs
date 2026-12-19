@@ -164,32 +164,26 @@ fn layers(kind: Kind) -> u32 {
     }
 }
 
-/// Uploads prepared panels and puts them in the scene (replacing any), to
-/// sweep in from afar.
+/// Uploads prepared panels and puts them in the scene (replacing any but
+/// those of programs inside the black hole), to sweep in from afar.
 pub fn install(renderer: &Renderer, scene: &mut Scene, panels: Vec<Prepared>) {
-    scene.clear_panels();
-    let (mut wl, mut cl) = (0u32, 0u32);
+    scene.panels.retain(|p| matches!(p.source, Source::App(_)));
     for p in panels {
         if scene.panels.len() >= scene::MAX_PANELS {
             break;
         }
-        let layer = match p.kind {
-            Kind::Window if wl < render::WIN_LAYERS => &mut wl,
-            Kind::Tab if cl < render::CARD_LAYERS => &mut cl,
-            _ => continue,
-        };
-        renderer.upload_panel(p.kind == Kind::Window, *layer, &p.levels);
+        let Some(layer) = scene.free_layer(p.kind, layers(p.kind)) else { continue };
+        renderer.upload_panel(p.kind == Kind::Window, layer, &p.levels);
         let (uv_scale, half) = dims(&p);
         scene.add_panel(PanelSpec {
             kind: p.kind,
             source: p.source,
-            layer: *layer,
+            layer,
             uv_scale,
             half,
             title: p.title,
             label: p.label,
         });
-        *layer += 1;
     }
     scene.arrange();
 }
@@ -560,7 +554,7 @@ impl Live {
             spawn_session_watcher(tx.clone());
             // The Firefox extension, if installed, connects through this.
             if let Err(e) = crate::ipc::serve(tx.clone()) {
-                eprintln!("blackhole: Firefox tabs can only be shown, not switched to: {e}");
+                eprintln!("blackhole: the Firefox extension cannot connect ({e}): tabs follow the session file instead");
             }
         }
         let now = Instant::now();
@@ -930,7 +924,8 @@ impl Live {
                 Kind::Window => windows,
                 Kind::Tab => tabs,
             };
-            if !kind_on || q.leaving || q.dead {
+            // Programs inside the black hole are not captured: theirs stay.
+            if !kind_on || q.leaving || q.dead || matches!(q.source, Source::App(_)) {
                 continue;
             }
             match (0..panels.len()).find(|&j| !used[j] && same(q, &panels[j])) {

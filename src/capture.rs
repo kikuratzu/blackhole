@@ -50,7 +50,7 @@ pub struct Tab {
 #[cfg(not(windows))]
 /// Runs a command, capturing stdout, killing it after `timeout`.
 /// Returns (exited successfully, stdout).
-fn run(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
+pub(crate) fn run(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

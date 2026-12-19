@@ -1,5 +1,7 @@
 // Pass 2: bring the traced g-buffer up to full resolution and shade what
-// each ray ended on. Ray attributes (escape direction, panel uv) are
+// each ray ended on. Alpha is 1 less how much of the pixel is the front of a
+// program's window, which the camera shows as it was drawn (no glow, grade
+// or grain: it is being used). Ray attributes (escape direction, panel uv) are
 // interpolated rather than the shaded colour, so stars and window text stay
 // sharp even when the ray tracing itself runs at a lower resolution.
 
@@ -233,6 +235,7 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let a11 = textureLoad(g_attr, corner(i0, 3u, hi), 0);
 
     var color: vec3<f32>;
+    var program = 0.0;
     if (a00.w == a10.w && a00.w == a01.w && a00.w == a11.w) {
         // All four rays ended on the same thing: interpolate what they hit,
         // with its screen-space gradients, and shade once.
@@ -244,6 +247,9 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         color = e.rgb;
         if (e.a > 0.002) {
             color += e.a * shade(a, dx, dy);
+            if (a00.w > 1.5 && a.z > 0.0) {
+                program = e.a * panels[u32(a00.w - 1.5)].style.w;
+            }
         }
     } else {
         // An edge: shade each texel on its own and blend. The sky uses the
@@ -309,6 +315,9 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
         color = bg + pcol;
+        if (ptype > 0.0) {
+            program = p_e.a * panels[pidx].style.w;
+        }
         if (ok && p_w > 1e-4 && bg_w > 1e-4) {
             let o = off / p_w;
             let spread = off2 / p_w - dot(o, o);
@@ -327,9 +336,10 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 let panel_col = pe.rgb + pe.a * shade_panel(pidx, ab_to_uv(pidx, inside), p_g / p_w,
                     (s1.xy - s0.xy) * half, (s2.xy - s0.xy) * half);
                 color = cover * panel_col + (1.0 - cover) * (bg / bg_w);
+                program = cover * pe.a * panels[pidx].style.w;
             }
         }
     }
     color = min(max(color, vec3<f32>(0.0)), vec3<f32>(6.0e4));
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(color, 1.0 - clamp(program, 0.0, 1.0));
 }
