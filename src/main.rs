@@ -216,10 +216,10 @@ impl Default for Look {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Speed of the jets' plasma pattern (units of c): knots stream outwards.
 const JET_FLOW: f32 = 0.95;
 
+#[allow(clippy::too_many_arguments)]
 fn make_globals(
     scene: &Scene,
     b: &scene::Basis,

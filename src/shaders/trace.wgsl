@@ -281,11 +281,17 @@ fn jet_lit(y: f32) -> f32 {
 
 // Jet light gathered along p0 + t d, t in [0, t_end] (d spans the whole
 // piece; plen = path length at p0). Returns the light and the parameter t
-// of the piece's closest approach to the axis, where it is concentrated.
+// around which it is concentrated.
 fn jet_piece(p0: vec3<f32>, d: vec3<f32>, t_end: f32, plen: f32) -> vec4<f32> {
     let dd = max(d.x * d.x + d.z * d.z, 1e-12);
     let t_ax = -(p0.x * d.x + p0.z * d.z) / dd;
-    let ts = clamp(t_ax, 0.0, t_end);
+    // The light of a crossing spreads over about sig_t around the closest
+    // approach t_ax. Evaluated no nearer the piece's ends than that, the
+    // point moves smoothly from ray to ray even for pieces that run along
+    // the jet (at one end, they would show in bands).
+    let y0 = abs(p0.y + d.y * clamp(t_ax, 0.0, t_end));
+    let sig_t = 0.56 * jet_width(min(y0, JET_LEN)) * inverseSqrt(dd);
+    let ts = clamp(t_ax, min(sig_t, 0.5 * t_end), max(t_end - sig_t, 0.5 * t_end));
     let pc = p0 + d * ts;
     let y = abs(pc.y);
     if (y < 1.4 || y > JET_LEN) {
@@ -321,9 +327,16 @@ fn jet_piece(p0: vec3<f32>, d: vec3<f32>, t_end: f32, plen: f32) -> vec4<f32> {
     let side = select(-1.0, 1.0, pc.y >= 0.0);
     let across = normalize(vec3<f32>(d.z, 0.0, -d.x) + vec3<f32>(1e-7, 0.0, 0.0));
     let sig = dot(pa, across) / w;
-    let s = y - G.jet2.y * G.cam_up.w;
-    let foot = (plen + ts * len) * G.extra.y / G.gbuf.z;
-    let lod = log2(max(foot * 95.0 / w, 1.0));
+    // The pattern is seen as it was when the light left it, a path length
+    // ago: knots coming our way seem to outrun light, receding ones crawl.
+    let dist = plen + ts * len;
+    let s = y - G.jet2.y * (G.cam_up.w - dist);
+    let foot = dist * G.extra.y / G.gbuf.z;
+    // Mip level: the pixel's footprint across the jet; and where a crossing
+    // spreads over several pieces (which happens running along the jet),
+    // the stretch of the pattern between their samples (1024-texel noise).
+    let ext = abs(d.y) * t_end * clamp(4.3 * sig_t / t_end - 1.0, 0.0, 1.0);
+    let lod = log2(max(max(foot * 95.0 / w, ext * 5.7), 1.0));
     // Filaments vary across the jet; knots span its width.
     let fil = textureSampleLevel(noise_tex, samp_repeat, vec2<f32>(s * 0.0044 + side * 0.31, sig * 0.09 + side * 0.17), lod).r;
     let kn = textureSampleLevel(noise_tex, samp_repeat, vec2<f32>(s * 0.0056 + side * 0.53, sig * 0.02 + 0.5), lod).g;
