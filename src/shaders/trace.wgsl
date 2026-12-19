@@ -31,6 +31,9 @@ const MAX_STEPS: i32 = 400;
 // renderer gives columns of the screen whose rays cannot come near the jets
 // (see jet_strip in render.rs) to a lean tracer without them.
 override JETS: bool = true;
+// Whether this tracer draws the quasar's disk. The quiet black hole gets a
+// tracer without it.
+override QDISK: bool = true;
 
 // Step in orbital angle: grows with distance (light bends little far out),
 // bounded so that one step never covers more than steps.w * r of path.
@@ -154,6 +157,69 @@ fn inside_panel(a: f32, b: f32, p: Panel) -> bool {
     return dot(q, q) <= rc * rc;
 }
 
+// ---------------------------------------------------------------- quasar disk
+//
+// Fed hard, the disk swells far out: white-hot inside, then golden spiral
+// arms with dark lanes of dust between them, cooling to a dusky rim and a
+// haze of dust beyond, which shines in the centre's light. Its own light
+// falls off far slower than the quiet disk's. The arms are trailing
+// logarithmic spirals that turn as one rigid pattern while the gas streams
+// through them at its own orbital speed.
+
+const QD_OUT: f32 = 70.0;      // outer radius of its dust (must match scene::QDISK_OUT)
+const QD_FRONT: f32 = 8.0;     // width of the edge of its lit part (scene::QDISK_FRONT)
+const QD_T: f32 = 4800.0;      // temperature scale (K)
+const QD_GAIN: f32 = 5.5;
+// Colour of the centre's light scattered by the outer disk's dust, forwards
+// and backwards (luminance 1).
+const QD_DUST_FWD: vec3<f32> = vec3<f32>(1.6, 0.85, 0.62);
+const QD_DUST_BACK: vec3<f32> = vec3<f32>(2.9, 0.5, 0.38);
+
+// The quasar disk's light at p (radius r, azimuth ang, lr = ln(r) / TAU),
+// with frequency shift g, the turbulence of the quiet disk (fil, clump), its
+// texture level and texel size, and the photon's direction.
+fn quasar_disk(p: vec3<f32>, r: f32, ang: f32, lr: f32, g: f32, fil: f32, clump: f32, lod: f32, texel: f32, n_ph: vec3<f32>) -> vec4<f32> {
+    // Temperature falls as r^-0.55, brightness as r^-1.8.
+    let x = G.disk.x / r;
+    let prof = pow(x, 2.2) * (1.0 - 0.92 * sqrt(x)) * 9.22;
+
+    // Arms: trailing spirals of 2 and of 5 arms (pitch about 9 and 16
+    // degrees) beating against each other, bent by slow noise in the frame
+    // that turns with them, and faded to their mean where a pixel spans
+    // much of one.
+    let ang_p = ang - G.qdisk.z;
+    let wn = textureSampleLevel(noise_tex, samp_repeat, vec2<f32>(ang_p / TAU + 0.31, lr + 0.77), max(lod - 1.585, 4.0)).g;
+    let lnr = log(r);
+    let warp = 5.0 * wn;
+    let spread = texel * exp2(lod) * 17.0 / r;
+    let arm = 0.5 + (0.3 * cos(2.0 * ang_p + 13.0 * lnr + warp) + 0.2 * cos(5.0 * ang_p + 17.0 * lnr + 1.3 * warp))
+        * exp(-0.5 * spread * spread);
+    let band = smoothstep(0.2, 0.85, arm);
+
+    // Opaque out to about r = 50 (the more so the more slanted the view
+    // through it), then a haze of dust thinning out to a ragged edge.
+    let rr = r * (1.0 + 0.3 * (clump - 0.5));
+    let edge_in = smoothstep(G.disk.x * 0.985, G.disk.x * 1.07, r);
+    let rim = 1.0 - smoothstep(QD_OUT * 0.45, QD_OUT, rr);
+    let dens = edge_in * rim * rim * (0.7 + 0.5 * clump) * (0.8 + 0.4 * fil);
+    let alpha = min(1.0 - exp(-8.0 * dens / max(abs(n_ph.y), 0.06)), 0.9995);
+
+    // Its own light dies out in the outer disk; the lanes between the arms
+    // are dimmer and cooler, dusky red.
+    let fade = 1.0 - smoothstep(QD_OUT * 0.15, QD_OUT * 0.75, rr);
+    let temp = max(QD_T * pow(max(prof, 1e-4), 0.25) * (0.9 + 0.2 * fil) * mix(0.62, 1.0, band), 1900.0);
+    let bright = (0.25 + 1.7 * fil * fil) * (0.4 + 1.0 * clump) * mix(0.3, 1.45, band) * fade;
+    let own = bb(temp * g) * (pow(max(prof, 1e-4), 0.82) * bright * QD_GAIN * pow(max(g, 0.0), 3.0));
+    // Out there the dust shines instead, in the centre's light scattered
+    // mostly forwards (Henyey-Greenstein, g = 0.5, plus a little evenly):
+    // pale on the near side, dusky red on the far side.
+    let cs = dot(p, n_ph) / r;
+    let hg = 0.25 + 0.75 * pow(1.25 - cs, -1.5);
+    let dust = mix(QD_DUST_BACK, QD_DUST_FWD, smoothstep(-0.5, 0.6, cs))
+        * (0.12 * hg * smoothstep(28.0, 62.0, r) * (0.6 + 0.8 * clump));
+    return vec4<f32>((own + dust) * alpha, alpha);
+}
+
 // Light from the thin disk where the ray crosses it at `p` (radius r).
 // n_ph: direction the photon travels (towards the camera).
 // plen: path length so far, used to pick a texture level of detail.
@@ -226,7 +292,16 @@ fn disk_emission(p: vec3<f32>, r: f32, n_ph: vec3<f32>, plen: f32, order: f32) -
     let col = bb(temp * g);
     let bright = 0.3 + 1.6 * fil * fil;
     let lum = prof * bright * pow(max(g, 0.0), 3.0) * G.misc.z;
-    return vec4<f32>(col * (lum * alpha), alpha);
+    var res = vec4<f32>(col * (lum * alpha), alpha);
+    if (QDISK) {
+        // The quasar's disk is lit out to a front that moves out as the hole
+        // starts feeding hard, and back in as it stops.
+        let ql = 1.0 - smoothstep(G.qdisk.x - QD_FRONT, G.qdisk.x, r);
+        if (ql > 0.0) {
+            res = mix(res, quasar_disk(p, r, ang, lr, g, fil, clump, lod, texel, n_ph), ql);
+        }
+    }
+    return res;
 }
 
 // ---------------------------------------------------------------- quasar jets
@@ -244,11 +319,16 @@ fn disk_emission(p: vec3<f32>, r: f32, n_ph: vec3<f32>, plen: f32, order: f32) -
 const JET_LEN: f32 = 420.0;   // must match scene::JET_LEN
 const JET_BETA: f32 = 0.6;    // bulk speed of the visible flow (units of c)
 const JET_GAMMA: f32 = 1.25;  // its Lorentz factor
-const JET_SHEATH: vec3<f32> = vec3<f32>(0.34, 0.47, 1.0);
-const JET_SPINE: vec3<f32> = vec3<f32>(0.78, 0.86, 1.0);
+const JET_SHEATH: vec3<f32> = vec3<f32>(0.72, 0.62, 1.0);
+const JET_SPINE: vec3<f32> = vec3<f32>(0.9, 0.94, 1.0);
+// The jets lie inside the cone rho < JET_CONE_A + JET_CONE_B |y|, which
+// holds 2.55 jet radii at every height (must match render.rs).
+const JET_CONE_A: f32 = 3.5;
+const JET_CONE_B: f32 = 0.058;
 
+// Radius of a jet at height y: tightly collimated, opening by about 2 degrees.
 fn jet_width(y: f32) -> f32 {
-    return 0.32 + 0.045 * y + 0.26 * sqrt(y);
+    return 0.35 + 0.02 * y + 0.1 * sqrt(y);
 }
 
 // Error function, absolute error below 5e-4 (Abramowitz & Stegun 7.1.27:
@@ -297,10 +377,19 @@ fn jet_piece(p0: vec3<f32>, d: vec3<f32>, t_end: f32, plen: f32) -> vec4<f32> {
     if (y < 1.4 || y > JET_LEN) {
         return vec4<f32>(0.0, 0.0, 0.0, ts);
     }
-    // Beyond 2.5 radii the profile is below 0.2% of its peak.
+    // A spine thinner than a pixel would flicker as it moves: each part of
+    // the profile is widened to the pixel's footprint, keeping its light.
+    // v1, v3, v6: squared radii of exp(-q), exp(-3q), exp(-6q) so widened.
     let w = jet_width(y);
+    let w2 = w * w;
+    let len = length(d);
+    let dist = plen + ts * len;
+    let foot = dist * G.extra.y / G.gbuf.z;
+    let f2 = 0.25 * foot * foot;
+    let v1 = w2 + f2;
+    // Beyond 2.5 radii the profile is below 0.2% of its peak.
     let rc2 = pc.x * pc.x + pc.z * pc.z;
-    if (rc2 > 6.25 * w * w) {
+    if (rc2 > 6.25 * v1) {
         return vec4<f32>(0.0, 0.0, 0.0, ts);
     }
     let lit = jet_lit(y) * smoothstep(1.4, 4.2, y) * (1.0 - smoothstep(JET_LEN * 0.55, JET_LEN, y));
@@ -310,17 +399,16 @@ fn jet_piece(p0: vec3<f32>, d: vec3<f32>, t_end: f32, plen: f32) -> vec4<f32> {
 
     // Closest approach of the whole line: rho^2(t) = rho_min^2 + (t - t_ax)^2 dd.
     let pa = p0 + d * t_ax;
-    let q_min = (pa.x * pa.x + pa.z * pa.z) / (w * w);
-    let k = sqrt(dd) / w;
+    let rho2 = pa.x * pa.x + pa.z * pa.z;
+    let sdd = sqrt(dd);
     let x0 = -t_ax;
     let x1 = t_end - t_ax;
-    let len = length(d);
-    // Sheath exp(-q) - exp(-3q) is hollow (limb brightened); spine exp(-9q).
-    let e1 = exp(-q_min);
-    let e3 = e1 * e1 * e1;
-    let g1 = e1 * gauss_int(k, x0, x1);
-    let g3 = e3 * gauss_int(k * 1.7320508, x0, x1);
-    let g9 = e3 * e3 * e3 * gauss_int(k * 3.0, x0, x1);
+    let v3 = w2 / 3.0 + f2;
+    let v6 = w2 / 6.0 + f2;
+    // Sheath exp(-q) - exp(-3q) is hollow (limb brightened); spine exp(-6q).
+    let g1 = (w2 / v1) * exp(-rho2 / v1) * gauss_int(sdd * inverseSqrt(v1), x0, x1);
+    let g3 = (w2 / (3.0 * v3)) * exp(-rho2 / v3) * gauss_int(sdd * inverseSqrt(v3), x0, x1);
+    let g6 = (w2 / (6.0 * v6)) * exp(-rho2 / v6) * gauss_int(sdd * inverseSqrt(v6), x0, x1);
 
     // Streaks along the flow, mapped by height (moving outwards with the
     // plasma) and signed offset across the line of sight.
@@ -329,9 +417,7 @@ fn jet_piece(p0: vec3<f32>, d: vec3<f32>, t_end: f32, plen: f32) -> vec4<f32> {
     let sig = dot(pa, across) / w;
     // The pattern is seen as it was when the light left it, a path length
     // ago: knots coming our way seem to outrun light, receding ones crawl.
-    let dist = plen + ts * len;
     let s = y - G.jet2.y * (G.cam_up.w - dist);
-    let foot = dist * G.extra.y / G.gbuf.z;
     // Mip level: the pixel's footprint across the jet; and where a crossing
     // spreads over several pieces (which happens running along the jet),
     // the stretch of the pattern between their samples (1024-texel noise).
@@ -350,7 +436,7 @@ fn jet_piece(p0: vec3<f32>, d: vec3<f32>, t_end: f32, plen: f32) -> vec4<f32> {
     let r = length(pc);
     let g = mix(1.0, delta, G.disk.w) * sqrt(max(1.0 - 1.0 / r, 1e-4)) * G.extra.x;
     let amp = G.jet2.x * lit * fall * pow(g, 2.7) * len / w;
-    let light = (JET_SHEATH * ((g1 - g3) * streak * 1.4) + JET_SPINE * (g9 * 2.2)) * (knot * amp);
+    let light = (JET_SHEATH * ((g1 - g3) * streak * 1.6) + JET_SPINE * (g6 * 7.0)) * (knot * amp);
     return vec4<f32>(light, ts);
 }
 
@@ -395,15 +481,15 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
     var act = active_set(cands, 0.0, e1, e2);
 
     // Can this ray come near the jets at all? They lie inside the cone
-    // rho < 2.1 + 0.2 |y| (2.5 jet radii, see jet_piece), which a tilted orbital
-    // plane meets only within r_jets of the hole. The ray gets no closer to
-    // the hole than the camera if it heads outwards, else than (a lower bound
-    // on) its periapsis.
+    // rho < JET_CONE_A + JET_CONE_B |y|, which a tilted orbital plane meets
+    // only within r_jets of the hole. The ray gets no closer to the hole than
+    // the camera if it heads outwards, else than (a lower bound on) its
+    // periapsis.
     var r_jets = 0.0;
     if (JETS && G.jet2.x > 0.0) {
         let ny = abs(lnorm.y);
-        let den = ny - 0.2 * sqrt(max(1.0 - ny * ny, 0.0));
-        r_jets = select(1e9, 2.1 / den, den > 1e-3);
+        let den = ny - JET_CONE_B * sqrt(max(1.0 - ny * ny, 0.0));
+        r_jets = select(1e9, JET_CONE_A / den, den > 1e-3);
         let b_imp = r0 * sin_psi * inverseSqrt(max(1.0 - 1.0 / r0, 1e-4));
         let r_low = select(r0, max(b_imp - 1.2, 1.0), cos_psi < 0.0);
         if (r_low > r_jets) {
@@ -412,7 +498,7 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
     }
 
     let r_in = G.disk.x;
-    let r_out = G.disk.y;
+    let r_out = G.qdisk.y;
     let esc_u = G.look.w;
 
     var col = vec3<f32>(0.0);
@@ -559,13 +645,13 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
 
         // Jet light along this segment: optically thin, it only adds light,
         // dimmed by whatever of the segment lies in front of it. First a cheap
-        // test against the jets' bounding cone rho < 2.1 + 0.2 |y|, i.e.
-        // sin(theta) < 2.1 u + 0.2 |cos(theta)| (theta from the axis):
+        // test against the jets' bounding cone rho < A + B |y|, i.e.
+        // sin(theta) < A u + B |cos(theta)| (theta from the axis):
         // along the step |cos(theta)| (= |fy|) exceeds its larger end value
         // by at most h^2 / 8, and u its larger end value little (a 5% margin,
         // which also covers the chord's sagitta). The jets start at |y| = 1.4.
         let f_max = min(max(abs(fy), abs(fyn)) + 0.125 * h * h, 1.0);
-        if (JETS && sqrt(1.0 - f_max * f_max) < 2.2 * max(u, un) + 0.2 * f_max && f_max > 1.3 * min(u, un)) {
+        if (JETS && sqrt(1.0 - f_max * f_max) < (JET_CONE_A * 1.05) * max(u, un) + JET_CONE_B * f_max && f_max > 1.3 * min(u, un)) {
             let jl = jet_piece(pos, seg, select(1.0, best_t, best_i >= 0 && !see_through), path);
             var wj = trans;
             if (jl.w > tc) {

@@ -26,11 +26,24 @@ pub struct Globals {
     pub ring: [f32; 4],
     /// Quasar jets: (tail, head) of the current and of the previous episode.
     pub jet: [f32; 4],
-    /// Jet power (0 = none to draw), flow speed, head glow, quasar amount.
+    /// Jet power (0 = none to draw), flow speed, head glow; unused.
     pub jet2: [f32; 4],
     /// (tail, head) of the oldest jet episode; unused.
     pub jet3: [f32; 4],
+    /// Quasar disk: radius it is lit out to, radius of all disk light,
+    /// angle of its spiral pattern, quasar amount.
+    pub qdisk: [f32; 4],
 }
+
+/// The tracer variants (see Renderer::p_trace).
+const TRACE_BLACK_HOLE: usize = 0;
+const TRACE_QUASAR: usize = 1;
+const TRACE_QUASAR_JETS: usize = 2;
+
+/// The quasar jets' bounding cone, rho < JET_CONE_A + JET_CONE_B |y| (must
+/// match trace.wgsl).
+const JET_CONE_A: f64 = 3.5;
+const JET_CONE_B: f64 = 0.058;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -100,12 +113,13 @@ pub struct Renderer {
     bgl_comp: wgpu::BindGroupLayout,
     bgl_bloom: wgpu::BindGroupLayout,
     bgl_final: wgpu::BindGroupLayout,
-    /// Tracers without and with the quasar jets (an override constant, so
-    /// the quiet black hole, and the columns of the screen whose rays cannot
-    /// come near the jets, pay nothing for them).
-    p_trace: [wgpu::RenderPipeline; 2],
-    /// Photon ring rays, without and with jets.
-    p_trace_ring: [wgpu::RenderPipeline; 2],
+    /// Tracers for the quiet black hole, for the quasar's disk, and for its
+    /// disk and jets (override constants, so the quiet black hole pays
+    /// nothing for the quasar, nor the columns of the screen whose rays
+    /// cannot come near the jets for those). Indexed by TRACE_*.
+    p_trace: [wgpu::RenderPipeline; 3],
+    /// Photon ring rays, the same three ways.
+    p_trace_ring: [wgpu::RenderPipeline; 3],
     p_comp: wgpu::RenderPipeline,
     p_down0: wgpu::RenderPipeline,
     p_down: wgpu::RenderPipeline,
@@ -358,8 +372,8 @@ fn jet_strip(g: &Globals) -> Option<(u32, u32)> {
         let cos_psi = dir.dot(e1);
         let sin_psi = (1.0 - cos_psi * cos_psi).max(0.0).sqrt().max(1e-6);
         let n_y = (e1.cross(dir).y.abs() / sin_psi).min(1.0);
-        let den = n_y - 0.2 * (1.0 - n_y * n_y).max(0.0).sqrt();
-        let r_jets = if den > 1e-3 { 2.1 / den } else { 1e9 };
+        let den = n_y - JET_CONE_B * (1.0 - n_y * n_y).max(0.0).sqrt();
+        let r_jets = if den > 1e-3 { JET_CONE_A / den } else { 1e9 };
         let r_low = if cos_psi < 0.0 { (r0 * sin_psi / shrink - 1.2).max(1.0) } else { r0 };
         r_jets / r_low
     };
@@ -513,9 +527,12 @@ impl Renderer {
         let m_bloom = shader(&device, "bloom", include_str!("shaders/bloom.wgsl"));
         let m_final = shader(&device, "final", include_str!("shaders/final.wgsl"));
 
-        let jets = |on: bool| [("JETS", if on { 1.0 } else { 0.0 })];
-        let p_trace = [false, true].map(|on| {
-            pipeline_with(&device, "trace", &bgl_trace, &m_trace, "fs_trace", &[target(HDR), target(ATTR)], &jets(on))
+        let variant = |v: usize| {
+            let on = |b: bool| if b { 1.0 } else { 0.0 };
+            [("QDISK", on(v != TRACE_BLACK_HOLE)), ("JETS", on(v == TRACE_QUASAR_JETS))]
+        };
+        let p_trace = [0, 1, 2].map(|v| {
+            pipeline_with(&device, "trace", &bgl_trace, &m_trace, "fs_trace", &[target(HDR), target(ATTR)], &variant(v))
         });
         // Photon ring: four more rays' emission, each a fifth, added on.
         let ring_blend = wgpu::BlendComponent {
@@ -523,7 +540,7 @@ impl Renderer {
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
-        let p_trace_ring = [false, true].map(|on| {
+        let p_trace_ring = [0, 1, 2].map(|v| {
             pipeline_with(
                 &device,
                 "trace ring",
@@ -538,7 +555,7 @@ impl Renderer {
                     }),
                     Some(wgpu::ColorTargetState { format: ATTR, blend: None, write_mask: wgpu::ColorWrites::empty() }),
                 ],
-                &jets(on),
+                &variant(v),
             )
         });
         let p_comp = pipeline(&device, "composite", &bgl_comp, &m_comp, "fs_composite", &[target(HDR)]);
@@ -854,10 +871,15 @@ impl Renderer {
             // Columns whose rays may meet the quasar jets get the tracer with
             // jets, the rest the lean one. The draws must not overlap: a
             // draw over pixels another one is still tracing waits for it.
-            let strip = if globals.jet2[0] > 0.0 { jet_strip(&globals) } else { None };
+            // The quasar's tracers as long as any of it shows (at a quasar
+            // amount of 0 they draw the quiet disk, so the two kinds of
+            // column always agree).
+            let jets = globals.jet2[0] > 0.0;
+            let lean = if jets || globals.qdisk[3] > 0.0 { TRACE_QUASAR } else { TRACE_BLACK_HOLE };
+            let strip = if jets { jet_strip(&globals) } else { None };
             let parts = match strip {
-                Some((xa, xb)) => [(0, 0, xa), (1, xa, xb), (0, xb, tw)],
-                None => [(0, 0, tw), (0, 0, 0), (0, 0, 0)],
+                Some((xa, xb)) => [(lean, 0, xa), (TRACE_QUASAR_JETS, xa, xb), (lean, xb, tw)],
+                None => [(lean, 0, tw), (lean, 0, 0), (lean, 0, 0)],
             };
             pass.set_bind_group(0, &s.bg_trace, &[]);
             pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);

@@ -17,8 +17,9 @@ struct Globals {
     steps: vec4<f32>,      // ray step in phi: min, r coefficient, max; max step as a fraction of r
     ring: vec4<f32>,       // x = 1 while the photon ring gets extra rays (set by the renderer)
     jet: vec4<f32>,        // quasar jets: tail, head of the current episode; tail, head of the last
-    jet2: vec4<f32>,       // jet power (0 = none), flow speed, head glow, quasar amount 0..1
+    jet2: vec4<f32>,       // jet power (0 = none), flow speed, head glow; unused
     jet3: vec4<f32>,       // tail, head of the oldest jet episode; unused
+    qdisk: vec4<f32>,      // quasar disk: lit out to (front), all disk light within, spiral pattern angle, quasar amount
 };
 
 struct Panel {

@@ -4,10 +4,11 @@ A real-time, GPU ray-traced Schwarzschild black hole. Your open windows and
 Firefox tabs float around it as panels: drag them, throw them into orbit, or
 drop them through the event horizon. Light from everything is bent by the hole.
 
-Press **M** to turn it into a **quasar**: the hole starts feeding hard, its
-disk heats up to a blue-white blaze and relativistic jets fire from its poles
-(brighter where they head towards you). Press M again and the jets break off
-and fly away while the disk cools down.
+Press **M** to turn it into a **quasar**: the hole starts feeding hard and its
+disk swells far out, white-hot at the centre, with golden spiral arms, dark
+lanes of dust and a dusky haze at the rim, while narrow relativistic jets fire
+from its poles (brighter where they head towards you). Press M again and the
+jets break off and fly away while the disk shrinks back.
 
 ## Run
 

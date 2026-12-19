@@ -20,9 +20,17 @@ const JET_END: f64 = JET_LEN + 40.0;
 fn jet_front(t: f64) -> f64 {
     2.2 * ((1.35 * t).exp() - 1.0) + 3.0 * t
 }
-/// Real seconds the disk takes to heat up or cool down on a switch.
+/// Real seconds the disk takes to swell or shrink back on a switch.
 const QUASAR_SWITCH_SECONDS: f64 = 1.8;
 pub const DISK_OUT: f64 = 14.0;
+/// The quasar's disk: how far out it reaches, and the width of the edge of
+/// its lit part, which sweeps out as the hole starts feeding hard and back
+/// in as it stops (must match QD_OUT, QD_FRONT in trace.wgsl).
+const QDISK_OUT: f64 = 70.0;
+const QDISK_FRONT: f64 = 8.0;
+/// Turning rate of its spiral arms (radians per unit of time): the orbital
+/// rate at r = 10, so gas inside overtakes them and gas outside lags.
+pub const QDISK_PATTERN: f64 = 0.02236;
 pub const MAX_PANELS: usize = 32;
 
 // Integration constants shared with trace.wgsl.
@@ -456,9 +464,9 @@ impl Scene {
         }
     }
 
-    /// Switches between a quiet black hole and a quasar. The disk heats up
-    /// or cools down over a couple of seconds; jets launch from the poles,
-    /// or are cut off at the base and fly away.
+    /// Switches between a quiet black hole and a quasar. The disk swells or
+    /// shrinks back over a couple of seconds; jets launch from the poles, or
+    /// are cut off at the base and fly away.
     pub fn set_quasar(&mut self, on: bool) {
         if on == self.quasar {
             return;
@@ -486,10 +494,22 @@ impl Scene {
         }
     }
 
-    /// Eased 0..1 amount of quasar: drives the disk's heat and brightness.
+    /// Eased 0..1 amount of quasar: drives how far its disk is lit.
     pub fn quasar_amount(&self) -> f64 {
         let x = self.quasar_mix.clamp(0.0, 1.0);
         x * x * (3.0 - 2.0 * x)
+    }
+
+    /// Radius out to which the quasar's disk is lit: the inner edge of the
+    /// disk when quiet (nothing lit), past its rim when fully fed.
+    pub fn qdisk_front(&self) -> f64 {
+        let lo = DISK_IN * 0.9;
+        lo + self.quasar_amount() * (QDISK_OUT + QDISK_FRONT - lo)
+    }
+
+    /// Radius within which the disk gives light.
+    pub fn disk_out(&self) -> f64 {
+        DISK_OUT.max(self.qdisk_front().min(QDISK_OUT))
     }
 
     fn update_quasar(&mut self, dt_real: f64) {
@@ -759,7 +779,7 @@ impl Scene {
     /// 1/r beyond which nothing is left to hit: outside the disk and all
     /// panels. Rays leaving past it are finished analytically.
     pub fn escape_u(&self, b: &Basis) -> f64 {
-        let mut far = DISK_OUT;
+        let mut far = self.disk_out();
         for p in &self.panels {
             if !p.gone && p.fade > 0.001 {
                 let g = geom(p, b);

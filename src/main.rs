@@ -183,9 +183,7 @@ struct Look {
     nebula_gain: f32,
     disk_gain: f32,
     t_peak: f32,
-    /// The same two as a quasar, and the jets' brightness.
-    disk_gain_quasar: f32,
-    t_peak_quasar: f32,
+    /// The quasar jets' brightness.
     jet_power: f32,
     grain: f32,
     vignette: f32,
@@ -204,8 +202,6 @@ impl Default for Look {
             nebula_gain: 1.0,
             disk_gain: 2.6,
             t_peak: 5200.0,
-            disk_gain_quasar: 5.0,
-            t_peak_quasar: 22000.0,
             jet_power: 1.0,
             grain: 0.012,
             vignette: 0.25,
@@ -236,7 +232,6 @@ fn make_globals(
     let v = |x: DVec3, w: f64| [x.x as f32, x.y as f32, x.z as f32, w as f32];
     let dist = b.pos.length();
     let q = scene.quasar_amount() as f32;
-    let lerp = |a: f32, b: f32| a + (b - a) * q;
     Globals {
         cam_pos: v(b.pos, dist),
         cam_fwd: v(b.fwd, b.tan_half),
@@ -244,7 +239,7 @@ fn make_globals(
         cam_up: v(b.up, scene.time),
         res: [full.0 as f32, full.1 as f32, trace.0 as f32, trace.1 as f32],
         gbuf: [full.0 as f32, full.1 as f32, trace.0 as f32 / full.0 as f32, panels as f32],
-        disk: [scene::DISK_IN as f32, scene::DISK_OUT as f32, lerp(look.t_peak, look.t_peak_quasar), scene.doppler],
+        disk: [scene::DISK_IN as f32, scene::DISK_OUT as f32, look.t_peak, scene.doppler],
         look: [
             look.exposure,
             if look.bloom_on { look.bloom } else { 0.0 },
@@ -252,7 +247,7 @@ fn make_globals(
             esc_u as f32,
         ],
         post: [look.grain, look.vignette, if encode_srgb { 1.0 } else { 0.0 }, real_time as f32],
-        misc: [if hud { 1.0 } else { 0.0 }, look.nebula_gain, lerp(look.disk_gain, look.disk_gain_quasar), look.flow_period],
+        misc: [if hud { 1.0 } else { 0.0 }, look.nebula_gain, look.disk_gain, look.flow_period],
         extra: [
             (1.0 / (1.0 - 1.0 / dist).max(1e-3).sqrt()) as f32,
             (2.0 * b.tan_half / full.1 as f64) as f32,
@@ -271,9 +266,15 @@ fn make_globals(
             if scene.jets.iter().any(|j| j.alive()) { look.jet_power } else { 0.0 },
             JET_FLOW,
             if scene.jets[0].fed() { (1.0 - scene.jets[0].head() / scene::JET_LEN).clamp(0.0, 1.0) as f32 } else { 0.0 },
-            q,
+            0.0,
         ],
         jet3: [scene.jets[2].tail() as f32, scene.jets[2].head() as f32, 0.0, 0.0],
+        qdisk: [
+            scene.qdisk_front() as f32,
+            scene.disk_out() as f32,
+            (scene.time * scene::QDISK_PATTERN).rem_euclid(std::f64::consts::TAU) as f32,
+            q,
+        ],
     }
 }
 
