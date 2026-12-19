@@ -20,7 +20,7 @@ use std::time::Instant;
 #[path = "capture_win.rs"]
 mod win;
 #[cfg(windows)]
-pub use win::{close_window, focus_window};
+pub use win::{allow_any_foreground, close_window, focus_window};
 
 /// An open window.
 #[derive(Clone, Debug, PartialEq, Eq)]

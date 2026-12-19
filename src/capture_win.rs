@@ -19,8 +19,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 
 /// PrintWindow flag: also capture content drawn with DirectX (Windows 8.1+).
@@ -221,4 +221,12 @@ pub fn close_window(id: u64) -> Result<(), String> {
         return Err("could not ask the window to close".into());
     }
     Ok(())
+}
+
+/// Lets another program (the browser, asked to show a tab) come to the
+/// front: this one has the foreground, as it was just clicked.
+pub fn allow_any_foreground() {
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
 }

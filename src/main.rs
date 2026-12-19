@@ -13,6 +13,7 @@ mod capture;
 mod content;
 mod desktop;
 mod install;
+mod ipc;
 mod render;
 mod scene;
 
@@ -369,7 +370,7 @@ struct Hud {
 
 const KEYS: [(&str, &str); 18] = [
     ("Drag a window or tab", "move it (it is lensed too)"),
-    ("Double-click it", "switch to that window"),
+    ("Double-click it", "switch to that window or tab"),
     ("Release while moving", "throw it: orbit or fall in"),
     ("Scroll while dragging", "push it away / pull it closer"),
     ("Drag empty space / right-drag", "orbit the camera"),
@@ -829,7 +830,7 @@ impl Running {
         self.input.last_press = None;
         let p = &self.scene.panels[idx];
         let title = scene::short(&p.title, 48);
-        match desktop::focus(p.source) {
+        match desktop::focus(p.source, &p.title) {
             Ok(()) => {
                 // Let go of it where it is, and step out of the way.
                 self.end_drag();
@@ -926,7 +927,7 @@ impl Running {
             (_, "x") if !repeat => {
                 self.scene.close_on_drop = !self.scene.close_on_drop;
                 self.hud.toast(if self.scene.close_on_drop {
-                    "The horizon closes the windows you throw in (apps still ask about unsaved work)"
+                    "The horizon closes the windows and tabs you throw in (apps still ask about unsaved work)"
                 } else {
                     "The horizon only hides what you throw in"
                 });
@@ -1444,8 +1445,26 @@ fn offscreen(a: &Args, fonts: &Fonts) {
     }
 }
 
+/// The release .exe on Windows has no console of its own: show command-line
+/// output in the one it was started from.
+fn attach_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
-    match std::env::args().nth(1).as_deref() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // Started by Firefox, for the Black hole extension.
+    if ipc::is_host(&raw) {
+        ipc::run_host();
+    }
+    if raw.iter().any(|a| matches!(a.as_str(), "--install" | "--uninstall" | "-h" | "--help")) {
+        attach_console();
+    }
+    match raw.first().map(String::as_str) {
         Some(cmd @ ("--install" | "--uninstall")) => {
             let r = if cmd == "--install" { install::install() } else { install::uninstall() };
             match r {

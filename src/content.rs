@@ -506,6 +506,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 pub struct Live {
     jobs: Sender<Job>,
     rx: Receiver<Incoming>,
+    #[cfg(test)]
     tx: Sender<Incoming>,
     /// A full capture is under way: hold off until it is in.
     loading: bool,
@@ -557,11 +558,16 @@ impl Live {
         }
         if follow_tabs {
             spawn_session_watcher(tx.clone());
+            // The Firefox extension, if installed, connects through this.
+            if let Err(e) = crate::ipc::serve(tx.clone()) {
+                eprintln!("blackhole: Firefox tabs can only be shown, not switched to: {e}");
+            }
         }
         let now = Instant::now();
         Live {
             jobs,
             rx,
+            #[cfg(test)]
             tx,
             loading: true,
             follow_windows,
@@ -587,13 +593,10 @@ impl Live {
         }
     }
 
-    /// A sender for others that report what is open (the Firefox bridge).
+    /// A way to feed it messages, for tests.
+    #[cfg(test)]
     pub fn sender(&self) -> Sender<Incoming> {
         self.tx.clone()
-    }
-
-    pub fn follows_tabs(&self) -> bool {
-        self.follow_tabs
     }
 
     /// Captures everything again (C). False if a capture is under way.
@@ -1068,13 +1071,30 @@ mod tests {
     }
 }
 
+/// For the tests that start the live machinery: the Firefox bridge leaves
+/// its address in a scratch folder, not the real one. These tests share the
+/// environment, so run them one at a time (`--test-threads=1`).
+#[cfg(test)]
+fn isolate_bridge() -> std::path::PathBuf {
+    let rt = std::env::temp_dir().join(format!("blackhole-test-{}", std::process::id()));
+    std::fs::create_dir_all(&rt).unwrap();
+    // SAFETY: these tests run one at a time; nothing else reads the
+    // environment meanwhile.
+    unsafe {
+        std::env::set_var("XDG_RUNTIME_DIR", &rt);
+        std::env::set_var("LOCALAPPDATA", &rt);
+    }
+    rt
+}
+
 /// Runs the live machinery without a window for a few seconds, with the real
 /// Firefox tabs (no window screenshots, so the clipboard is not touched):
-/// cargo test --release -- --ignored --nocapture live_tabs_headless
+/// cargo test --release -- --ignored --nocapture --test-threads=1 live_tabs_headless
 #[cfg(test)]
 #[test]
 #[ignore]
 fn live_tabs_headless() {
+    let rt = isolate_bridge();
     let renderer = crate::headless_renderer();
     let args = Args { windows: false, ..Args::default() };
     let mut scene = Scene::new();
@@ -1108,22 +1128,24 @@ fn live_tabs_headless() {
         println!("  {:?} {:?}", p.source, scene::short(&p.title, 50));
     }
     assert!(live.pending.is_empty());
+    let _ = std::fs::remove_dir_all(rt);
 }
 
 /// Feeds made-up tab lists through the live machinery (no window, no
 /// screenshots): the extension takes over the panels, tabs open, close and
 /// change, and the extension goes away again.
-/// cargo test --release -- --ignored --nocapture live_follows_tab_changes
+/// cargo test --release -- --ignored --nocapture --test-threads=1 live_follows_tab_changes
 #[cfg(test)]
 #[test]
 #[ignore]
 fn live_follows_tab_changes() {
+    let rt = isolate_bridge();
     let renderer = crate::headless_renderer();
     let args = Args { windows: false, ..Args::default() };
     let mut scene = Scene::new();
     let mut live = Live::start(Arc::new(Fonts::load()), &args);
     let tx = live.sender();
-    let mut run = |live: &mut Live, scene: &mut Scene, secs: f64| {
+    let run = |live: &mut Live, scene: &mut Scene, secs: f64| {
         let start = Instant::now();
         while start.elapsed().as_secs_f64() < secs {
             live.poll(scene, &renderer);
@@ -1178,4 +1200,86 @@ fn live_follows_tab_changes() {
     println!("after the extension left: {got:?}");
     assert!(got.iter().all(|s| matches!(s, Source::Session(_))));
     assert_eq!(got.len(), n);
+    let _ = std::fs::remove_dir_all(rt);
+}
+
+/// The whole chain without a window: the app's side of the Firefox bridge
+/// (started by `Live`), the real `blackhole` binary as the native host, and
+/// this test playing Firefox on the host's stdin and stdout. Needs a release
+/// build of the app first.
+/// cargo build --release && cargo test --release -- --ignored --nocapture --test-threads=1 firefox_bridge_end_to_end
+#[cfg(test)]
+#[test]
+#[ignore]
+fn firefox_bridge_end_to_end() {
+    use std::io::Write;
+    let rt = isolate_bridge();
+    let renderer = crate::headless_renderer();
+    // No windows, and no session file: only the extension's tabs.
+    let args = Args { windows: false, ..Args::default() };
+    let mut scene = Scene::new();
+    let mut live = Live::start(Arc::new(Fonts::load()), &args);
+    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/blackhole");
+    let mut host = std::process::Command::new(&exe)
+        .args(["/x/blackhole.json", crate::install::EXTENSION_ID])
+        .env("XDG_RUNTIME_DIR", &rt)
+        .env("LOCALAPPDATA", &rt)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("a release build of blackhole");
+    let mut to_firefox = host.stdout.take().unwrap();
+    let mut from_firefox = host.stdin.take().unwrap();
+    let tabs = serde_json::json!({"type": "tabs", "tabs": [
+        {"id": 41, "title": "First tab", "url": "https://one.example.org/", "lastAccessed": 2},
+        {"id": 42, "title": "Second tab", "url": "https://two.example.org/", "lastAccessed": 1}
+    ]});
+    crate::ipc::write_frame(&mut from_firefox, tabs.to_string().as_bytes()).unwrap();
+    from_firefox.flush().unwrap();
+
+    let start = Instant::now();
+    let has = |s: &Scene, src: Source| s.panels.iter().any(|p| p.source == src && !p.leaving);
+    while !(has(&scene, Source::Tab(41)) && has(&scene, Source::Tab(42))) {
+        assert!(start.elapsed() < Duration::from_secs(10), "tab panels never came");
+        live.poll(&mut scene, &renderer);
+        scene.update(1.0 / 60.0);
+        scene.reap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("tab panels after {:.1}s: {:?}", start.elapsed().as_secs_f64(), scene.panels.iter().map(|p| (p.source, &p.title)).collect::<Vec<_>>());
+    assert!(live.extension_connected);
+
+    // Throwing a tab into the hole closes it: the command reaches Firefox.
+    crate::desktop::close(Source::Tab(42)).unwrap();
+    let cmd: serde_json::Value = serde_json::from_slice(&crate::ipc::read_frame(&mut to_firefox).unwrap()).unwrap();
+    assert_eq!(cmd, serde_json::json!({"type": "close", "id": 42}));
+    println!("Firefox was told: {cmd}");
+
+    // Firefox closes the tab; its panel fades away.
+    let tabs = serde_json::json!({"type": "tabs", "tabs": [
+        {"id": 41, "title": "First tab", "url": "https://one.example.org/", "lastAccessed": 2}
+    ]});
+    crate::ipc::write_frame(&mut from_firefox, tabs.to_string().as_bytes()).unwrap();
+    from_firefox.flush().unwrap();
+    let start = Instant::now();
+    while has(&scene, Source::Tab(42)) || scene.panels.iter().any(|p| p.source == Source::Tab(42)) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the closed tab's panel stayed");
+        live.poll(&mut scene, &renderer);
+        scene.update(1.0 / 60.0);
+        scene.reap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("closed tab's panel gone after {:.1}s", start.elapsed().as_secs_f64());
+
+    // Firefox quits: the host exits and the app notices.
+    drop(from_firefox);
+    assert!(host.wait().unwrap().success());
+    let start = Instant::now();
+    while live.extension_connected {
+        assert!(start.elapsed() < Duration::from_secs(5), "the app did not notice");
+        live.poll(&mut scene, &renderer);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("the app noticed Firefox leave");
+    let _ = std::fs::remove_dir_all(&rt);
 }

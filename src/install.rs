@@ -102,6 +102,88 @@ pub fn native_manifest_path() -> Result<PathBuf, String> {
 /// The extension's id, which the native-messaging manifest allows in.
 pub const EXTENSION_ID: &str = "blackhole@kikuratzu";
 
+/// The Firefox extension, built in, so an installed copy can hand it out.
+const EXTENSION_FILES: [(&str, &[u8]); 4] = [
+    ("manifest.json", include_bytes!("../firefox/manifest.json")),
+    ("background.js", include_bytes!("../firefox/background.js")),
+    ("icon-48.png", include_bytes!("../firefox/icon-48.png")),
+    ("icon-96.png", include_bytes!("../firefox/icon-96.png")),
+];
+
+/// Where `--install` puts the Firefox extension, ready to add to Firefox.
+fn extension_path() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        Ok(exe_path()?.with_file_name("blackhole-firefox.xpi"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(data_home()?.join("blackhole").join("blackhole-firefox.xpi"))
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, t) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *t = c;
+    }
+    !data.iter().fold(!0u32, |c, &b| table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8))
+}
+
+/// A zip archive of `files`, stored without compression: all an .xpi needs.
+fn zip_stored(files: &[(&str, &[u8])]) -> Vec<u8> {
+    // 1 January 2026, midnight, in MS-DOS form.
+    let (time, date) = (0u16, ((2026 - 1980) << 9 | 1 << 5 | 1) as u16);
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in files {
+        let offset = out.len() as u32;
+        let crc = crc32(data);
+        let (size, name_len) = (data.len() as u32, name.len() as u16);
+        let header = |sig: u32, central_entry: bool| {
+            let mut h = Vec::new();
+            h.extend(sig.to_le_bytes());
+            if central_entry {
+                h.extend(20u16.to_le_bytes()); // made by: zip 2.0
+            }
+            for v in [10u16, 0, 0, time, date] {
+                h.extend(v.to_le_bytes()); // needed version, flags, stored, time, date
+            }
+            for v in [crc, size, size] {
+                h.extend(v.to_le_bytes());
+            }
+            h.extend(name_len.to_le_bytes());
+            h.extend(0u16.to_le_bytes()); // no extra field
+            if central_entry {
+                for v in [0u16, 0, 0] {
+                    h.extend(v.to_le_bytes()); // comment, disk, internal attributes
+                }
+                h.extend(0u32.to_le_bytes()); // external attributes
+                h.extend(offset.to_le_bytes());
+            }
+            h.extend(name.as_bytes());
+            h
+        };
+        out.extend(header(0x0403_4b50, false));
+        out.extend(*data);
+        central.extend(header(0x0201_4b50, true));
+    }
+    let (cd_offset, cd_size, n) = (out.len() as u32, central.len() as u32, files.len() as u16);
+    out.extend(central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    for v in [0u16, 0, n, n] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(cd_size.to_le_bytes());
+    out.extend(cd_offset.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
 fn native_manifest(exe: &Path) -> String {
     serde_json::json!({
         "name": "blackhole",
@@ -178,6 +260,8 @@ pub fn install() -> Result<String, String> {
     copy_self(&exe)?;
     let manifest = native_manifest_path()?;
     write(&manifest, native_manifest(&exe).as_bytes())?;
+    let xpi = extension_path()?;
+    write(&xpi, &zip_stored(&EXTENSION_FILES))?;
     let mut done = vec![format!("program: {}", exe.display())];
 
     #[cfg(windows)]
@@ -206,6 +290,10 @@ pub fn install() -> Result<String, String> {
         done.push(format!("app menu entry: {}", desktop.display()));
     }
     done.push(format!("Firefox host: {}", manifest.display()));
+    done.push(format!(
+        "Firefox extension: {}\n  (to let Black hole switch to and close tabs, add it to Firefox: see the README)",
+        xpi.display()
+    ));
     Ok(done.join("\n"))
 }
 
@@ -243,6 +331,12 @@ pub fn uninstall() -> Result<String, String> {
         remove(&icon_file()?, &mut removed);
     }
     remove(&native_manifest_path()?, &mut removed);
+    let xpi = extension_path()?;
+    remove(&xpi, &mut removed);
+    #[cfg(not(windows))]
+    if let Some(dir) = xpi.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
     remove(&exe, &mut removed);
     if exe.exists() {
         removed.push(format!("(could not remove {}, it may be running)", exe.display()));
@@ -252,6 +346,28 @@ pub fn uninstall() -> Result<String, String> {
         let _ = std::fs::remove_dir(dir);
     }
     Ok(if removed.is_empty() { "nothing was installed".into() } else { removed.join("\n") })
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::*;
+
+    #[test]
+    fn crc_matches_the_standard_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn the_extension_archive_lists_every_file() {
+        let z = zip_stored(&EXTENSION_FILES);
+        assert_eq!(&z[..4], &0x0403_4b50u32.to_le_bytes());
+        let end = z.len() - 22;
+        assert_eq!(&z[end..end + 4], &0x0605_4b50u32.to_le_bytes());
+        assert_eq!(u16::from_le_bytes([z[end + 10], z[end + 11]]) as usize, EXTENSION_FILES.len());
+        let manifest: serde_json::Value = serde_json::from_slice(EXTENSION_FILES[0].1).unwrap();
+        assert_eq!(manifest["browser_specific_settings"]["gecko"]["id"], EXTENSION_ID);
+    }
 }
 
 #[cfg(all(test, not(windows)))]

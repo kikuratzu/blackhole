@@ -56,6 +56,34 @@ screenshot passes through the clipboard (which is put back straight after), so
 there a window's picture is taken when it opens; press **C** for fresh
 pictures of everything. On Windows the pictures refresh on their own.
 
+## Firefox tabs
+
+Without help, tabs are read from Firefox's session file, which Firefox saves
+every 15 seconds or so: the panels follow your tabs, but cannot switch to a
+tab or close one. With the Black hole Firefox extension (in the `firefox`
+folder) the tab panels follow Firefox at once, double-clicking one switches
+Firefox to that tab, and with X on, throwing one into the hole closes it.
+
+1. Install the app once with `--install` (see above). This also lets Firefox
+   start it for the extension, and writes the extension, ready to add, to
+   `~/.local/share/blackhole/blackhole-firefox.xpi` (Windows: next to the
+   installed program). The extension and the app talk only through Firefox
+   and this computer; nothing goes online.
+2. Add the extension to Firefox:
+   - **To try it:** open `about:debugging#/runtime/this-firefox`, click
+     *Load Temporary Add-on…* and pick `blackhole-firefox.xpi`. It stays until
+     Firefox restarts.
+   - **To keep it** in Firefox ESR, Developer Edition or Nightly: set
+     `xpinstall.signatures.required` to `false` in `about:config`, then open
+     `about:addons`, and in the gear menu choose *Install Add-on From File…*
+     and pick `blackhole-firefox.xpi`.
+   - **To keep it** in regular Firefox, which only installs signed extensions:
+     sign the `firefox` folder for free as an unlisted extension with
+     Mozilla's
+     [web-ext](https://extensionworkshop.com/documentation/develop/getting-started-with-web-ext/)
+     (`web-ext sign --channel=unlisted`, with a Mozilla add-ons account), then
+     install the signed `.xpi` the same way.
+
 ## Controls
 
 Press **H** in the app for the full list.
@@ -64,8 +92,8 @@ Press **H** in the app for the full list.
 |---|---|
 | Drag a window or tab | move it (scroll while dragging: push away / pull closer) |
 | Release while moving | throw it: orbit or fall in |
-| Double-click a window | switch to that window |
-| X | windows you throw in are closed for real (off at start) |
+| Double-click a window or tab | switch to it (tabs need the Firefox extension) |
+| X | windows and tabs you throw in are closed for real (off at start) |
 | Drag empty space / right-drag | orbit the camera |
 | Scroll | zoom |
 | Space, + / - | pause, speed up / slow down time |
