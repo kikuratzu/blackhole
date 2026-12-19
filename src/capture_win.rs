@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 
 /// PrintWindow flag: also capture content drawn with DirectX (Windows 8.1+).
@@ -196,8 +197,41 @@ pub fn capture_windows(exclude_pid: u32, max: usize, mut each: impl FnMut(Shot))
         }
         if let Some(image) = grab(w.hwnd) {
             count += 1;
-            each(Shot { app_id: w.app_id, title: w.title, image });
+            each(Shot { id: w.hwnd as usize as u64, app_id: w.app_id, title: w.title, image });
         }
     }
     Ok(count)
+}
+
+fn live(id: u64) -> Result<HWND, String> {
+    let hwnd = id as usize as HWND;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return Err("that window is already closed".into());
+    }
+    Ok(hwnd)
+}
+
+/// Brings a window to the front (restoring it if minimised).
+pub fn focus_window(id: u64) -> Result<(), String> {
+    let hwnd = live(id)?;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        // Allowed: this program has the foreground, as it was just clicked.
+        if SetForegroundWindow(hwnd) == 0 {
+            return Err("Windows did not let the window come to the front".into());
+        }
+    }
+    Ok(())
+}
+
+/// Asks a window to close, as its close button does: the app may still ask
+/// about unsaved work.
+pub fn close_window(id: u64) -> Result<(), String> {
+    let hwnd = live(id)?;
+    if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+        return Err("could not ask the window to close".into());
+    }
+    Ok(())
 }

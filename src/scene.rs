@@ -56,6 +56,17 @@ pub enum Kind {
     Tab,
 }
 
+/// What a panel shows, so it can be focused or closed for real.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Source {
+    /// A picture only: demo panels, and tabs read from Firefox's session file.
+    Static,
+    /// A real window: niri's window id, or the HWND on Windows.
+    Window(u64),
+    /// A Firefox tab, by the extension's tab id.
+    Tab(u64),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Motion {
     /// Floating in place.
@@ -72,6 +83,11 @@ pub enum Motion {
 
 pub struct PanelObj {
     pub kind: Kind,
+    pub source: Source,
+    /// Let go by hand (dragged and released): only such a panel closes its
+    /// window when it falls in. Everything done to all panels at once (S, O,
+    /// R) clears it.
+    pub thrown: bool,
     pub layer: u32,
     pub uv_scale: [f32; 2],
     pub half: DVec2,
@@ -429,6 +445,10 @@ pub struct Scene {
     pub doppler_target: f32,
     pub auto_orbit: bool,
     pub events: Vec<String>,
+    /// Windows and tabs let go by hand that have crossed the horizon, with
+    /// their titles: the app closes them if `close_on_drop` is on.
+    pub swallowed: Vec<(Source, String)>,
+    pub close_on_drop: bool,
     /// Quasar mode: the hole feeds hard, the disk blazes and jets fire.
     pub quasar: bool,
     /// 0..1, how far the switch to quasar has gone (linear; eased on use).
@@ -458,6 +478,8 @@ impl Scene {
             doppler_target: 1.0,
             auto_orbit: true,
             events: Vec::new(),
+            swallowed: Vec::new(),
+            close_on_drop: false,
             quasar: false,
             quasar_mix: 0.0,
             jets: [JetEpisode::NONE; 3],
@@ -535,7 +557,7 @@ impl Scene {
     }
 
     /// Adds a panel; call `arrange` once all have been added.
-    pub fn add_panel(&mut self, kind: Kind, layer: u32, uv_scale: [f32; 2], half: DVec2, title: String) {
+    pub fn add_panel(&mut self, kind: Kind, source: Source, layer: u32, uv_scale: [f32; 2], half: DVec2, title: String) {
         let slot = self.panels.iter().filter(|p| p.kind == kind).count();
         let i = self.panels.len();
         // Start far away, so panels sweep in when they are arranged.
@@ -543,6 +565,8 @@ impl Scene {
         let start = DVec3::new(a.cos() * 60.0, 6.0 + 10.0 * hash01(i, 2), a.sin() * 60.0 + 30.0);
         self.panels.push(PanelObj {
             kind,
+            source,
+            thrown: false,
             layer,
             uv_scale,
             half,
@@ -607,6 +631,7 @@ impl Scene {
         let homes = self.homes();
         for (p, (target, orbit_vel)) in self.panels.iter_mut().zip(homes) {
             p.gone = false;
+            p.thrown = false;
             p.stretch = 1.0;
             p.shrink = 1.0;
             if matches!(p.motion, Motion::Falling { .. }) || p.fade < 0.05 {
@@ -652,6 +677,7 @@ impl Scene {
             }
             let r = p.pos.length();
             let t = DVec3::Y.cross(p.pos).normalize_or(DVec3::X);
+            p.thrown = false;
             p.vel = t * circular_speed(r) * 0.35;
             p.motion = Motion::Free;
         }
@@ -665,6 +691,7 @@ impl Scene {
             }
             let r = p.pos.length().max(4.0);
             let t = DVec3::Y.cross(p.pos).normalize_or(DVec3::X);
+            p.thrown = false;
             p.vel = t * circular_speed(r);
             p.motion = Motion::Free;
         }
@@ -766,6 +793,9 @@ impl Scene {
                         p.fade = ((1.0 - e) as f32).powf(1.2);
                         if t >= 1.0 {
                             p.gone = true;
+                            if p.thrown && p.source != Source::Static {
+                                self.swallowed.push((p.source, p.title.clone()));
+                            }
                             self.events.push(format!("“{}” crossed the event horizon", short(&p.title, 48)));
                         }
                         p.motion = Motion::Falling { t, r0 };
@@ -840,13 +870,13 @@ pub fn short(s: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn demo_scene() -> Scene {
+    pub(super) fn demo_scene() -> Scene {
         let mut s = Scene::new();
         for i in 0..3 {
-            s.add_panel(Kind::Window, i, [1.0, 0.75], DVec2::new(3.2, 2.4), format!("window {i}"));
+            s.add_panel(Kind::Window, Source::Static, i, [1.0, 0.75], DVec2::new(3.2, 2.4), format!("window {i}"));
         }
         for i in 0..8 {
-            s.add_panel(Kind::Tab, i, [1.0, 1.0], DVec2::new(1.6, 0.5), format!("tab {i}"));
+            s.add_panel(Kind::Tab, Source::Static, i, [1.0, 1.0], DVec2::new(1.6, 0.5), format!("tab {i}"));
         }
         s.settle();
         s
@@ -970,10 +1000,10 @@ mod physics_tests {
     fn panels_left_alone_stay_out_of_the_hole() {
         let mut s = Scene::new();
         for i in 0..3 {
-            s.add_panel(Kind::Window, i, [1.0, 0.75], DVec2::new(3.2, 2.4), format!("window {i}"));
+            s.add_panel(Kind::Window, Source::Static, i, [1.0, 0.75], DVec2::new(3.2, 2.4), format!("window {i}"));
         }
         for i in 0..12 {
-            s.add_panel(Kind::Tab, i, [1.0, 1.0], DVec2::new(1.6, 0.5), format!("tab {i}"));
+            s.add_panel(Kind::Tab, Source::Static, i, [1.0, 1.0], DVec2::new(1.6, 0.5), format!("tab {i}"));
         }
         s.arrange();
         let mut min_r = vec![f64::MAX; s.panels.len()];
@@ -991,6 +1021,42 @@ mod physics_tests {
         for (i, p) in s.panels.iter().enumerate() {
             println!("{:10} min r {:6.2} now r {:6.2}", p.title, min_r[i], p.pos.length());
         }
+    }
+
+    fn run_until_gone(s: &mut Scene) {
+        for _ in 0..60 * 60 {
+            s.update(1.0 / 60.0);
+            if s.panels.iter().all(|p| p.gone) {
+                return;
+            }
+        }
+        panic!("panels did not fall in");
+    }
+
+    #[test]
+    fn letting_go_of_everything_never_closes_windows() {
+        let mut s = tests::demo_scene();
+        for (i, p) in s.panels.iter_mut().enumerate() {
+            p.source = Source::Window(i as u64);
+        }
+        s.drop_all();
+        run_until_gone(&mut s);
+        assert!(s.swallowed.is_empty());
+    }
+
+    #[test]
+    fn a_window_thrown_in_by_hand_is_swallowed() {
+        let mut s = tests::demo_scene();
+        s.panels.truncate(1);
+        let p = &mut s.panels[0];
+        p.source = Source::Window(7);
+        // As end_drag does for a slow release right by the hole.
+        p.thrown = true;
+        p.pos = DVec3::new(2.2, 0.0, 0.0);
+        p.motion = Motion::Parked { anchor: p.pos };
+        run_until_gone(&mut s);
+        assert_eq!(s.swallowed.len(), 1);
+        assert_eq!(s.swallowed[0].0, Source::Window(7));
     }
 }
 

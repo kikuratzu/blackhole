@@ -19,9 +19,11 @@ use std::time::{Duration, Instant};
 #[path = "capture_win.rs"]
 mod win;
 #[cfg(windows)]
-pub use win::capture_windows;
+pub use win::{capture_windows, close_window, focus_window};
 
 pub struct Shot {
+    /// niri's window id, or the HWND on Windows.
+    pub id: u64,
     pub app_id: String,
     pub title: String,
     pub image: RgbaImage,
@@ -37,7 +39,7 @@ pub struct Tab {
 #[cfg(not(windows))]
 /// Runs a command, capturing stdout, killing it after `timeout`.
 /// Returns (exited successfully, stdout).
-fn run(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
+pub(crate) fn run(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -171,6 +173,29 @@ fn list_windows(exclude_pid: u32) -> Result<Vec<WinInfo>, String> {
 }
 
 #[cfg(not(windows))]
+fn niri_action(action: &str, id: u64) -> Result<(), String> {
+    let id = id.to_string();
+    match run(Command::new("niri").args(["msg", "action", action, "--id", &id]), Duration::from_secs(3)) {
+        Some((true, _)) => Ok(()),
+        Some((false, _)) => Err(format!("niri refused to {action} window {id}")),
+        None => Err("niri msg was not found".into()),
+    }
+}
+
+#[cfg(not(windows))]
+/// Brings a window into view and gives it the keyboard.
+pub fn focus_window(id: u64) -> Result<(), String> {
+    niri_action("focus-window", id)
+}
+
+#[cfg(not(windows))]
+/// Asks a window to close, as its close button does: the app may still ask
+/// about unsaved work.
+pub fn close_window(id: u64) -> Result<(), String> {
+    niri_action("close-window", id)
+}
+
+#[cfg(not(windows))]
 fn private_dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join(format!("blackhole-capture-{}", std::process::id()))
@@ -230,7 +255,7 @@ pub fn capture_windows(exclude_pid: u32, max: usize, mut each: impl FnMut(Shot))
         let _ = std::fs::remove_file(&path);
         if let Some(image) = img {
             count += 1;
-            each(Shot { app_id: w.app_id, title: w.title, image });
+            each(Shot { id: w.id, app_id: w.app_id, title: w.title, image });
         }
     }
     restore_clipboard(clipboard);

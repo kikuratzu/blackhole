@@ -43,7 +43,8 @@ menu (Windows: Start menu and desktop shortcuts). `--uninstall` removes them
 again.
 
 Add `--demo` to use sample panels instead of your real windows and tabs,
-`--quasar` to start as a quasar, or `--cinema` to start in cinema mode.
+`--quasar` to start as a quasar, `--cinema` to start in cinema mode, or
+`--close-on-drop` to start with X on.
 
 Window capture works on Windows and on Linux with the niri compositor; on
 other systems the demo panels are shown. Firefox tabs are read from Firefox's
@@ -57,6 +58,8 @@ Press **H** in the app for the full list.
 |---|---|
 | Drag a window or tab | move it (scroll while dragging: push away / pull closer) |
 | Release while moving | throw it: orbit or fall in |
+| Double-click a window | switch to that window |
+| X | windows you throw in are closed for real (off at start) |
 | Drag empty space / right-drag | orbit the camera |
 | Scroll | zoom |
 | Space, + / - | pause, speed up / slow down time |

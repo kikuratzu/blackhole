@@ -10,6 +10,7 @@
 mod art;
 mod assets;
 mod capture;
+mod desktop;
 mod install;
 mod render;
 mod scene;
@@ -18,7 +19,7 @@ use art::Fonts;
 use assets::MipLevel;
 use glam::{DVec2, DVec3};
 use render::{Globals, Renderer};
-use scene::{Kind, Motion, Scene};
+use scene::{Kind, Motion, Scene, Source};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -55,6 +56,7 @@ struct Args {
     quasar: bool,
     switch: bool,
     cinema: bool,
+    close_on_drop: bool,
 }
 
 fn usage() -> ! {
@@ -68,7 +70,8 @@ fn usage() -> ! {
          --max-tabs N      at most N tabs (default 20)\n\
          --quality Q       fixed render scale 0.3..1 instead of automatic\n\
          --quasar          start as a quasar (press M to switch)\n\
-         --cinema          start in cinema mode, with widescreen bars (press L)\n\n\
+         --cinema          start in cinema mode, with widescreen bars (press L)\n\
+         --close-on-drop   windows you throw into the hole are closed for real (press X)\n\n\
          --install         copy the program to your user folder and add a shortcut that opens it\n\
          --uninstall       remove what --install added\n\n\
          offscreen (no window):\n\
@@ -108,6 +111,7 @@ fn parse_args() -> Args {
         quasar: false,
         switch: false,
         cinema: false,
+        close_on_drop: false,
     };
     let mut real = false;
     let v: Vec<String> = std::env::args().skip(1).collect();
@@ -156,6 +160,7 @@ fn parse_args() -> Args {
             "--quasar" => a.quasar = true,
             "--switch" => a.switch = true,
             "--cinema" => a.cinema = true,
+            "--close-on-drop" => a.close_on_drop = true,
             "--steps" => {
                 let s = next(&mut i);
                 let v: Vec<f32> = s.split(',').map(|x| num(x.to_string()) as f32).collect();
@@ -308,6 +313,7 @@ fn letterbox_bar(full: (u32, u32), amount: f32) -> f64 {
 
 struct Prepared {
     kind: Kind,
+    source: Source,
     title: String,
     width: u32,
     height: u32,
@@ -319,9 +325,9 @@ enum Incoming {
     Done { panels: Vec<Prepared>, note: String },
 }
 
-fn prepare(kind: Kind, title: String, img: image::RgbaImage) -> Prepared {
+fn prepare(kind: Kind, source: Source, title: String, img: image::RgbaImage) -> Prepared {
     let (width, height) = img.dimensions();
-    Prepared { kind, title, width, height, levels: assets::mips_rgba8_srgb(width, height, img.into_raw()) }
+    Prepared { kind, source, title, width, height, levels: assets::mips_rgba8_srgb(width, height, img.into_raw()) }
 }
 
 /// Gathers the panels: real windows and tabs, or demo ones.
@@ -334,10 +340,10 @@ fn load_content(fonts: &Fonts, a: &Args, status: &mut dyn FnMut(String)) -> (Vec
     let demo = |panels: &mut Vec<Prepared>| {
         for (app, title, img) in art::demo_windows(fonts) {
             let framed = art::window_panel(fonts, &img, &app, &title);
-            panels.push(prepare(Kind::Window, title, framed));
+            panels.push(prepare(Kind::Window, Source::Static, title, framed));
         }
         for (title, domain) in art::demo_tabs() {
-            panels.push(prepare(Kind::Tab, title.clone(), art::tab_card(fonts, &title, &domain, false)));
+            panels.push(prepare(Kind::Tab, Source::Static, title.clone(), art::tab_card(fonts, &title, &domain, false)));
         }
     };
     if a.demo {
@@ -350,7 +356,7 @@ fn load_content(fonts: &Fonts, a: &Args, status: &mut dyn FnMut(String)) -> (Vec
         match capture::capture_windows(std::process::id(), a.max_windows, |shot| {
             let framed = art::window_panel(fonts, &shot.image, &shot.app_id, &shot.title);
             let title = if shot.title.is_empty() { shot.app_id.clone() } else { shot.title.clone() };
-            wins.push(prepare(Kind::Window, title, framed));
+            wins.push(prepare(Kind::Window, Source::Window(shot.id), title, framed));
         }) {
             Ok(n) => notes.push(format!("{n} window{}", if n == 1 { "" } else { "s" })),
             Err(e) => notes.push(e),
@@ -364,7 +370,7 @@ fn load_content(fonts: &Fonts, a: &Args, status: &mut dyn FnMut(String)) -> (Vec
                 let n = tabs.len();
                 for t in tabs {
                     let card = art::tab_card(fonts, &t.title, &t.domain, t.pinned);
-                    panels.push(prepare(Kind::Tab, t.title, card));
+                    panels.push(prepare(Kind::Tab, Source::Static, t.title, card));
                 }
                 notes.push(if total > n { format!("{n} of {total} Firefox tabs") } else { format!("{n} Firefox tabs") });
             }
@@ -405,6 +411,7 @@ fn install_panels(renderer: &Renderer, scene: &mut Scene, panels: Vec<Prepared>)
                 let world = 6.4 / art::WIN_TEX as f64;
                 scene.add_panel(
                     Kind::Window,
+                    p.source,
                     wl,
                     [p.width as f32 / t, p.height as f32 / t],
                     DVec2::new(p.width as f64, p.height as f64) * world * 0.5,
@@ -414,7 +421,7 @@ fn install_panels(renderer: &Renderer, scene: &mut Scene, panels: Vec<Prepared>)
             }
             Kind::Tab if cl < render::CARD_LAYERS => {
                 renderer.upload_panel(false, cl, &p.levels);
-                scene.add_panel(Kind::Tab, cl, [1.0, 1.0], DVec2::new(1.6, 0.5), p.title);
+                scene.add_panel(Kind::Tab, p.source, cl, [1.0, 1.0], DVec2::new(1.6, 0.5), p.title);
                 cl += 1;
             }
             _ => {}
@@ -476,8 +483,9 @@ struct Hud {
     cinema: bool,
 }
 
-const KEYS: [(&str, &str); 16] = [
+const KEYS: [(&str, &str); 18] = [
     ("Drag a window or tab", "move it (it is lensed too)"),
+    ("Double-click it", "switch to that window"),
     ("Release while moving", "throw it: orbit or fall in"),
     ("Scroll while dragging", "push it away / pull it closer"),
     ("Drag empty space / right-drag", "orbit the camera"),
@@ -488,6 +496,7 @@ const KEYS: [(&str, &str); 16] = [
     ("O", "put everything in orbit"),
     ("R", "reset the layout, bring lost ones back"),
     ("C", "capture windows and tabs again"),
+    ("X", "what you throw in is closed for real (on/off)"),
     ("M", "switch black hole / quasar"),
     ("D  ·  B  ·  A", "Doppler beaming · bloom · auto-orbit"),
     ("L", "cinema mode: widescreen, slow camera moves"),
@@ -622,6 +631,8 @@ struct Input {
     orbit: Option<DVec2>,
     drag: Option<Drag>,
     hover: Option<usize>,
+    /// The last left press on a panel: when, which, where (for double-clicks).
+    last_press: Option<(Instant, usize, DVec2)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -733,6 +744,7 @@ impl App {
         renderer.resize(config.width, config.height);
         let mut scene = Scene::new();
         scene.set_quasar_now(self.args.quasar);
+        scene.close_on_drop = self.args.close_on_drop;
         let loader = Some(spawn_loader(self.fonts.clone(), self.args.clone()));
         let mut hud = Hud::new(config.width, config.height);
         hud.quasar = self.args.quasar;
@@ -844,7 +856,10 @@ impl ApplicationHandler for App {
                 r.last_input = Instant::now();
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
-                        if !r.begin_drag() {
+                        if r.begin_drag() {
+                            r.check_double_click();
+                        } else {
+                            r.input.last_press = None;
                             r.input.orbit = Some(r.input.cursor);
                         }
                     }
@@ -916,6 +931,32 @@ impl Running {
         true
     }
 
+    /// A second press on the same panel, soon and close to the first, opens
+    /// what it shows: the real window or tab comes to the front.
+    fn check_double_click(&mut self) {
+        let Some(idx) = self.input.drag.as_ref().map(|d| d.panel) else { return };
+        let now = Instant::now();
+        let cursor = self.input.cursor;
+        let double = matches!(self.input.last_press, Some((t, i, at))
+            if i == idx && now - t < Duration::from_millis(350) && at.distance(cursor) < 8.0);
+        if !double {
+            self.input.last_press = Some((now, idx, cursor));
+            return;
+        }
+        self.input.last_press = None;
+        let p = &self.scene.panels[idx];
+        let title = scene::short(&p.title, 48);
+        match desktop::focus(p.source) {
+            Ok(()) => {
+                // Let go of it where it is, and step out of the way.
+                self.end_drag();
+                self.window.set_minimized(true);
+                self.hud.toast(format!("Opened “{title}”"));
+            }
+            Err(e) => self.hud.toast(e),
+        }
+    }
+
     fn end_drag(&mut self) {
         let Some(d) = self.input.drag.take() else { return };
         let Some(p) = self.scene.panels.get_mut(d.panel) else { return };
@@ -928,6 +969,7 @@ impl Running {
             .unwrap_or((t1, p1));
         let v_world = if t1 - t0 > 0.004 { (p1 - p0) / (t1 - t0) } else { DVec3::ZERO };
         let v = v_world / self.scene.time_scale.max(0.1);
+        p.thrown = true;
         if v.length() < 0.012 {
             p.vel = DVec3::ZERO;
             p.motion = Motion::Parked { anchor: p.pos };
@@ -999,6 +1041,14 @@ impl Running {
                     "Quasar: the hole is feeding, its disk blazes and jets fire"
                 } else {
                     "Black hole: feeding stops, the jets break off"
+                });
+            }
+            (_, "x") if !repeat => {
+                self.scene.close_on_drop = !self.scene.close_on_drop;
+                self.hud.toast(if self.scene.close_on_drop {
+                    "The horizon closes the windows you throw in (apps still ask about unsaved work)"
+                } else {
+                    "The horizon only hides what you throw in"
                 });
             }
             (_, "a") if !repeat => {
@@ -1210,6 +1260,17 @@ impl Running {
                 eprintln!("[debug] event: {e}");
             }
             self.hud.toast(e);
+        }
+        for (source, title) in self.scene.swallowed.drain(..) {
+            if !self.scene.close_on_drop {
+                continue;
+            }
+            // niri can take a moment to answer: off the render thread.
+            std::thread::spawn(move || {
+                if let Err(e) = desktop::close(source) {
+                    eprintln!("blackhole: could not close “{title}”: {e}");
+                }
+            });
         }
 
         // Timing and automatic quality.
