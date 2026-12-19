@@ -31,6 +31,17 @@ cd blackhole
 cargo run --release
 ```
 
+To open it with a click from then on, install it once:
+
+```
+cargo run --release -- --install
+```
+
+This copies the program to `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\Programs\Blackhole`) and adds a *Black hole* entry to your app
+menu (Windows: Start menu and desktop shortcuts). `--uninstall` removes them
+again.
+
 Add `--demo` to use sample panels instead of your real windows and tabs,
 `--quasar` to start as a quasar, or `--cinema` to start in cinema mode.
 

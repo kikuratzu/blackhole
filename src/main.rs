@@ -10,6 +10,7 @@
 mod art;
 mod assets;
 mod capture;
+mod install;
 mod render;
 mod scene;
 
@@ -68,6 +69,8 @@ fn usage() -> ! {
          --quality Q       fixed render scale 0.3..1 instead of automatic\n\
          --quasar          start as a quasar (press M to switch)\n\
          --cinema          start in cinema mode, with widescreen bars (press L)\n\n\
+         --install         copy the program to your user folder and add a shortcut that opens it\n\
+         --uninstall       remove what --install added\n\n\
          offscreen (no window):\n\
          --shot FILE.png   render one frame to a PNG (demo content unless --real)\n\
          --bench N         render N frames and report the time per frame\n\
@@ -388,7 +391,7 @@ fn spawn_loader(fonts: Arc<Fonts>, a: Args) -> Receiver<Incoming> {
 }
 
 /// Uploads prepared panels and puts them in the scene (replacing any).
-fn install(renderer: &Renderer, scene: &mut Scene, panels: Vec<Prepared>) {
+fn install_panels(renderer: &Renderer, scene: &mut Scene, panels: Vec<Prepared>) {
     scene.clear_panels();
     let (mut wl, mut cl) = (0u32, 0u32);
     for p in panels {
@@ -418,6 +421,12 @@ fn install(renderer: &Renderer, scene: &mut Scene, panels: Vec<Prepared>) {
         }
     }
     scene.arrange();
+}
+
+fn window_icon() -> Option<winit::window::Icon> {
+    let img = image::load_from_memory_with_format(install::ICON_PNG, image::ImageFormat::Png).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 // ---------------------------------------------------------------- GPU setup
@@ -667,7 +676,8 @@ impl App {
         let attrs = Window::default_attributes()
             .with_title("Black hole")
             .with_inner_size(LogicalSize::new(1600.0, 1000.0))
-            .with_maximized(true);
+            .with_maximized(true)
+            .with_window_icon(window_icon());
         // Wayland app id, so the compositor can tell this window apart.
         #[cfg(target_os = "linux")]
         let attrs = {
@@ -1055,7 +1065,7 @@ impl Running {
         if let Some((panels, note)) = done {
             self.input.drag = None;
             self.input.hover = None;
-            install(&self.renderer, &mut self.scene, panels);
+            install_panels(&self.renderer, &mut self.scene, panels);
             self.hud.status = None;
             self.hud.toast(note);
             self.loader = None;
@@ -1330,7 +1340,7 @@ fn offscreen(a: &Args, fonts: &Fonts) {
     }
     let (panels, note) = load_content(fonts, a, &mut |s| eprintln!("{s}"));
     eprintln!("content: {note}");
-    install(&r, &mut scene, panels);
+    install_panels(&r, &mut scene, panels);
     scene.settle();
     scene.time = a.time;
     scene.set_quasar_now(a.quasar);
@@ -1476,6 +1486,19 @@ fn offscreen(a: &Args, fonts: &Fonts) {
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some(cmd @ ("--install" | "--uninstall")) => {
+            let r = if cmd == "--install" { install::install() } else { install::uninstall() };
+            match r {
+                Ok(msg) => {
+                    println!("{}:\n{msg}", if cmd == "--install" { "Installed" } else { "Removed" });
+                    std::process::exit(0)
+                }
+                Err(e) => fatal(&e),
+            }
+        }
+        _ => {}
+    }
     let args = parse_args();
     let fonts = Arc::new(Fonts::load());
     if !fonts.ok() {
