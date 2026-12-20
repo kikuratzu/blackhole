@@ -7,26 +7,35 @@
 //! this computer (captured through niri) and open Firefox tabs float around
 //! the hole as panels: drag them, throw them into orbit, or drop them in.
 
+mod apps;
 mod art;
 mod assets;
 mod capture;
+mod content;
+#[cfg(target_os = "linux")]
+mod desktop;
+mod inside;
+mod install;
+mod ipc;
 mod render;
 mod scene;
+mod search;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use art::Fonts;
-use assets::MipLevel;
 use glam::{DVec2, DVec3};
 use render::{Globals, Renderer};
-use scene::{Kind, Motion, Scene};
+use scene::{Motion, Scene, Source};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 // ---------------------------------------------------------------- options
@@ -54,6 +63,8 @@ struct Args {
     quasar: bool,
     switch: bool,
     cinema: bool,
+    /// Programs to start inside the black hole.
+    run: Vec<String>,
 }
 
 fn usage() -> ! {
@@ -67,7 +78,10 @@ fn usage() -> ! {
          --max-tabs N      at most N tabs (default 20)\n\
          --quality Q       fixed render scale 0.3..1 instead of automatic\n\
          --quasar          start as a quasar (press M to switch)\n\
-         --cinema          start in cinema mode, with widescreen bars (press L)\n\n\
+         --cinema          start in cinema mode, with widescreen bars (press L)\n\
+         --run \"CMD\"       start a program inside the black hole (more than once for more)\n\n\
+         --install         copy the program to your user folder and add a shortcut that opens it\n\
+         --uninstall       remove what --install added\n\n\
          offscreen (no window):\n\
          --shot FILE.png   render one frame to a PNG (demo content unless --real)\n\
          --bench N         render N frames and report the time per frame\n\
@@ -77,35 +91,43 @@ fn usage() -> ! {
          --hud             draw the help overlay in --shot\n\
          --real            use real windows and tabs in --shot / --bench\n\
          --simulate S      run the simulation S seconds before the --shot\n\
-         --switch          switch black hole / quasar as the simulation starts"
+         --switch          switch black hole / quasar as the simulation starts\n\
+         --run \"CMD\"       with --shot: wait for the program's window and show it"
     );
     std::process::exit(0)
 }
 
+impl Default for Args {
+    fn default() -> Args {
+        Args {
+            demo: false,
+            empty: false,
+            windows: true,
+            tabs: true,
+            max_windows: 10,
+            max_tabs: 20,
+            shot: None,
+            bench: None,
+            size: (1920, 1200),
+            scale: None,
+            time: 40.0,
+            yaw: None,
+            pitch: None,
+            dist: None,
+            hud: false,
+            steps: None,
+            drop: None,
+            simulate: 0.0,
+            quasar: false,
+            switch: false,
+            cinema: false,
+            run: Vec::new(),
+        }
+    }
+}
+
 fn parse_args() -> Args {
-    let mut a = Args {
-        demo: false,
-        empty: false,
-        windows: true,
-        tabs: true,
-        max_windows: 10,
-        max_tabs: 20,
-        shot: None,
-        bench: None,
-        size: (1920, 1200),
-        scale: None,
-        time: 40.0,
-        yaw: None,
-        pitch: None,
-        dist: None,
-        hud: false,
-        steps: None,
-        drop: None,
-        simulate: 0.0,
-        quasar: false,
-        switch: false,
-        cinema: false,
-    };
+    let mut a = Args::default();
     let mut real = false;
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -153,6 +175,7 @@ fn parse_args() -> Args {
             "--quasar" => a.quasar = true,
             "--switch" => a.switch = true,
             "--cinema" => a.cinema = true,
+            "--run" => a.run.push(next(&mut i)),
             "--steps" => {
                 let s = next(&mut i);
                 let v: Vec<f32> = s.split(',').map(|x| num(x.to_string()) as f32).collect();
@@ -290,6 +313,7 @@ fn make_globals(
             q,
         ],
         cine: [letterbox_bar(full, look.letterbox) as f32, 0.0, 0.0, 0.0],
+        orbit: [0.0; 4],
     }
 }
 
@@ -301,123 +325,10 @@ fn letterbox_bar(full: (u32, u32), amount: f32) -> f64 {
     (0.5 * (h - w / CINEMA_ASPECT)).max(0.0) * ease
 }
 
-// ---------------------------------------------------------------- content
-
-struct Prepared {
-    kind: Kind,
-    title: String,
-    width: u32,
-    height: u32,
-    levels: Vec<MipLevel>,
-}
-
-enum Incoming {
-    Status(String),
-    Done { panels: Vec<Prepared>, note: String },
-}
-
-fn prepare(kind: Kind, title: String, img: image::RgbaImage) -> Prepared {
-    let (width, height) = img.dimensions();
-    Prepared { kind, title, width, height, levels: assets::mips_rgba8_srgb(width, height, img.into_raw()) }
-}
-
-/// Gathers the panels: real windows and tabs, or demo ones.
-fn load_content(fonts: &Fonts, a: &Args, status: &mut dyn FnMut(String)) -> (Vec<Prepared>, String) {
-    let mut panels = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-    if a.empty {
-        return (panels, "no panels".into());
-    }
-    let demo = |panels: &mut Vec<Prepared>| {
-        for (app, title, img) in art::demo_windows(fonts) {
-            let framed = art::window_panel(fonts, &img, &app, &title);
-            panels.push(prepare(Kind::Window, title, framed));
-        }
-        for (title, domain) in art::demo_tabs() {
-            panels.push(prepare(Kind::Tab, title.clone(), art::tab_card(fonts, &title, &domain, false)));
-        }
-    };
-    if a.demo {
-        demo(&mut panels);
-        return (panels, "demo windows and tabs".into());
-    }
-    if a.windows && a.max_windows > 0 {
-        status("Capturing open windows…".into());
-        let mut wins = Vec::new();
-        match capture::capture_windows(std::process::id(), a.max_windows, |shot| {
-            let framed = art::window_panel(fonts, &shot.image, &shot.app_id, &shot.title);
-            let title = if shot.title.is_empty() { shot.app_id.clone() } else { shot.title.clone() };
-            wins.push(prepare(Kind::Window, title, framed));
-        }) {
-            Ok(n) => notes.push(format!("{n} window{}", if n == 1 { "" } else { "s" })),
-            Err(e) => notes.push(e),
-        }
-        panels.extend(wins);
-    }
-    if a.tabs && a.max_tabs > 0 {
-        status("Reading Firefox tabs…".into());
-        match capture::firefox_tabs(a.max_tabs) {
-            Ok((tabs, total)) => {
-                let n = tabs.len();
-                for t in tabs {
-                    let card = art::tab_card(fonts, &t.title, &t.domain, t.pinned);
-                    panels.push(prepare(Kind::Tab, t.title, card));
-                }
-                notes.push(if total > n { format!("{n} of {total} Firefox tabs") } else { format!("{n} Firefox tabs") });
-            }
-            Err(e) => notes.push(e),
-        }
-    }
-    if panels.is_empty() {
-        demo(&mut panels);
-        notes.push("nothing captured, so showing demo panels".into());
-    }
-    (panels, notes.join(" · "))
-}
-
-fn spawn_loader(fonts: Arc<Fonts>, a: Args) -> Receiver<Incoming> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let tx2 = tx.clone();
-        let (panels, note) = load_content(&fonts, &a, &mut |s| {
-            let _ = tx2.send(Incoming::Status(s));
-        });
-        let _ = tx.send(Incoming::Done { panels, note });
-    });
-    rx
-}
-
-/// Uploads prepared panels and puts them in the scene (replacing any).
-fn install(renderer: &Renderer, scene: &mut Scene, panels: Vec<Prepared>) {
-    scene.clear_panels();
-    let (mut wl, mut cl) = (0u32, 0u32);
-    for p in panels {
-        if scene.panels.len() >= scene::MAX_PANELS {
-            break;
-        }
-        match p.kind {
-            Kind::Window if wl < render::WIN_LAYERS => {
-                renderer.upload_panel(true, wl, &p.levels);
-                let t = art::WIN_TEX as f32;
-                let world = 6.4 / art::WIN_TEX as f64;
-                scene.add_panel(
-                    Kind::Window,
-                    wl,
-                    [p.width as f32 / t, p.height as f32 / t],
-                    DVec2::new(p.width as f64, p.height as f64) * world * 0.5,
-                    p.title,
-                );
-                wl += 1;
-            }
-            Kind::Tab if cl < render::CARD_LAYERS => {
-                renderer.upload_panel(false, cl, &p.levels);
-                scene.add_panel(Kind::Tab, cl, [1.0, 1.0], DVec2::new(1.6, 0.5), p.title);
-                cl += 1;
-            }
-            _ => {}
-        }
-    }
-    scene.arrange();
+fn window_icon() -> Option<winit::window::Icon> {
+    let img = image::load_from_memory_with_format(install::ICON_PNG, image::ImageFormat::Png).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 // ---------------------------------------------------------------- GPU setup
@@ -441,7 +352,7 @@ fn dbg_stage(what: &str) {
     }
 }
 
-fn debug() -> bool {
+pub(crate) fn debug() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("BLACKHOLE_DEBUG").is_some())
 }
@@ -465,20 +376,44 @@ struct Hud {
     quasar: bool,
     /// No hint line in cinema mode.
     cinema: bool,
+    /// The WAYLAND_DISPLAY of programs inside, for the help.
+    inside: Option<String>,
+    /// The search bar, as shown.
+    search: Option<SearchView>,
+    /// Where the search bar and its results were drawn (for clicks).
+    search_box: [f32; 4],
+    search_rows: Vec<[f32; 4]>,
+    /// Alt+Tab's list of windows (title, program), and the chosen one.
+    switcher: Option<(Vec<(String, String)>, usize)>,
 }
 
-const KEYS: [(&str, &str); 16] = [
+/// The search bar as the HUD shows it.
+struct SearchView {
+    query: String,
+    /// Kind, title and details of each result.
+    rows: Vec<(&'static str, String, String)>,
+    selected: usize,
+    /// A question about the chosen result (Enter again to go ahead).
+    note: Option<String>,
+}
+
+const KEYS: [(&str, &str); 21] = [
     ("Drag a window or tab", "move it (it is lensed too)"),
     ("Release while moving", "throw it: orbit or fall in"),
     ("Scroll while dragging", "push it away / pull it closer"),
     ("Drag empty space / right-drag", "orbit the camera"),
     ("Scroll", "zoom"),
+    ("T  ·  W", "a terminal · Firefox, running inside"),
+    ("Click into a program", "use it; click empty space to stop"),
+    ("Click a tab", "Firefox inside goes to it"),
+    ("/  ·  Alt+Space", "search windows, tabs and programs"),
+    ("Alt+Tab", "switch between programs inside"),
     ("Space", "pause time"),
     ("+  /  -", "speed up / slow down time"),
     ("S", "let go of everything (it falls in)"),
     ("O", "put everything in orbit"),
     ("R", "reset the layout, bring lost ones back"),
-    ("C", "capture windows and tabs again"),
+    ("C", "capture again: fresh pictures of everything"),
     ("M", "switch black hole / quasar"),
     ("D  ·  B  ·  A", "Doppler beaming · bloom · auto-orbit"),
     ("L", "cinema mode: widescreen, slow camera moves"),
@@ -498,6 +433,11 @@ impl Hud {
             stats_text: String::new(),
             quasar: false,
             cinema: false,
+            inside: None,
+            search: None,
+            search_box: [0.0; 4],
+            search_rows: Vec::new(),
+            switcher: None,
         }
     }
 
@@ -509,7 +449,11 @@ impl Hud {
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
-        self.toasts.push((msg.into(), Instant::now()));
+        let msg = msg.into();
+        if debug() {
+            eprintln!("[debug] toast: {msg}");
+        }
+        self.toasts.push((msg, Instant::now()));
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -555,10 +499,18 @@ impl Hud {
             art::draw_text(&mut self.img, reg, &self.stats_text, x0 + 14.0 * ui, 39.0 * ui, size, [200, 210, 225, 255]);
         }
 
-        if self.help {
+        self.search_rows.clear();
+        if let Some(view) = &self.search {
+            let (b, rows) = draw_search(&mut self.img, fonts, ui, view);
+            self.search_box = b;
+            self.search_rows = rows;
+        } else if let Some((list, at)) = &self.switcher {
+            draw_switcher(&mut self.img, fonts, ui, list, *at);
+        } else if self.help {
             let pw = (640.0 * ui).min(w - 40.0);
             let row = 31.0 * ui;
-            let ph = 120.0 * ui + row * KEYS.len() as f32;
+            let foot = if self.inside.is_some() { row } else { 0.0 };
+            let ph = 120.0 * ui + row * KEYS.len() as f32 + foot;
             let (x0, y0) = ((w - pw) * 0.5, ((h - ph) * 0.5).max(10.0));
             art::fill_round_rect(&mut self.img, x0, y0, x0 + pw, y0 + ph, 22.0 * ui, [12, 14, 21, 225]);
             let (title, line) = if self.quasar {
@@ -584,8 +536,13 @@ impl Hud {
                 art::draw_text(&mut self.img, reg, &d, x0 + pw * 0.46, yy, 16.0 * ui, [222, 227, 237, 255]);
                 yy += row;
             }
+            if let Some(socket) = &self.inside {
+                let line = format!("Programs started with WAYLAND_DISPLAY={socket} run inside too.");
+                let line = art::ellipsize(reg, &line, 14.0 * ui, pw - 64.0 * ui);
+                art::draw_text(&mut self.img, reg, &line, x0 + 32.0 * ui, yy + 4.0 * ui, 14.0 * ui, [150, 160, 182, 255]);
+            }
         } else if !self.cinema {
-            let hint = "H  help   ·   drag windows and tabs   ·   right-drag  orbit   ·   scroll  zoom";
+            let hint = "H  help   ·   /  search   ·   T  terminal   ·   drag windows and tabs   ·   right-drag  orbit   ·   scroll  zoom";
             let size = 14.0 * ui;
             let tw = art::text_width(reg, hint, size);
             let y1 = h - 18.0 * ui;
@@ -596,6 +553,106 @@ impl Hud {
     }
 }
 
+/// The colour a search result's kind is shown in.
+fn tag_color(tag: &str) -> [u8; 4] {
+    match tag {
+        "Inside" => [255, 196, 120, 255],
+        "Window" => [140, 190, 255, 255],
+        "Tab" => [120, 220, 200, 255],
+        _ => [190, 170, 255, 255],
+    }
+}
+
+/// A box of rows in the middle of the screen, the chosen one lit: the
+/// search bar's results and Alt+Tab's windows. Draws the box, its `head`
+/// space and `foot` line; returns the box and each row's rectangle.
+fn draw_list(
+    img: &mut image::RgbaImage,
+    fonts: &Fonts,
+    ui: f32,
+    head: f32,
+    rows: &[(&str, &str, &str)],
+    selected: Option<usize>,
+    foot: (&str, [u8; 4]),
+) -> ([f32; 4], Vec<[f32; 4]>) {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let (reg, bold) = (&fonts.regular, &fonts.bold);
+    let pw = (760.0 * ui).min(w - 40.0);
+    let row = 46.0 * ui;
+    let n = rows.len().max(1) as f32;
+    let ph = head + row * n + 52.0 * ui;
+    let x0 = ((w - pw) * 0.5).max(20.0);
+    let y0 = (h * 0.14).min((h - ph) * 0.5).max(10.0);
+    art::fill_round_rect(img, x0, y0, x0 + pw, y0 + ph, 20.0 * ui, [12, 14, 21, 238]);
+    let mut rects = Vec::new();
+    for (k, (tag, title, detail)) in rows.iter().enumerate() {
+        let ry = y0 + head + row * k as f32;
+        if Some(k) == selected {
+            art::fill_round_rect(img, x0 + 10.0 * ui, ry, x0 + pw - 10.0 * ui, ry + row - 4.0 * ui, 12.0 * ui, [255, 255, 255, 30]);
+        }
+        let base = ry + row * 0.5 + 5.0 * ui;
+        let mut x = x0 + 28.0 * ui;
+        if !tag.is_empty() {
+            art::draw_text(img, bold, tag, x, base, 13.0 * ui, tag_color(tag));
+            x += 86.0 * ui;
+        }
+        let room = x0 + pw - 28.0 * ui - x;
+        let title = art::ellipsize(reg, title, 17.0 * ui, room * if detail.is_empty() { 1.0 } else { 0.7 });
+        let tw = art::draw_text(img, reg, &title, x, base, 17.0 * ui, [236, 240, 248, 255]);
+        if !detail.is_empty() {
+            let left = room - tw - 16.0 * ui;
+            if left > 40.0 * ui {
+                let detail = art::ellipsize(reg, detail, 14.0 * ui, left);
+                art::draw_text(img, reg, &detail, x + tw + 16.0 * ui, base, 14.0 * ui, [140, 150, 172, 255]);
+            }
+        }
+        rects.push([x0, ry, x0 + pw, ry + row]);
+    }
+    if rows.is_empty() {
+        art::draw_text(img, reg, "Nothing matches", x0 + 28.0 * ui, y0 + head + row * 0.5 + 5.0 * ui, 16.0 * ui, [140, 150, 172, 255]);
+    }
+    let foot_text = art::ellipsize(reg, foot.0, 14.0 * ui, pw - 56.0 * ui);
+    art::draw_text(img, reg, &foot_text, x0 + 28.0 * ui, y0 + ph - 20.0 * ui, 14.0 * ui, foot.1);
+    ([x0, y0, x0 + pw, y0 + ph], rects)
+}
+
+fn draw_search(img: &mut image::RgbaImage, fonts: &Fonts, ui: f32, v: &SearchView) -> ([f32; 4], Vec<[f32; 4]>) {
+    let rows: Vec<(&str, &str, &str)> = v.rows.iter().map(|(t, a, b)| (*t, a.as_str(), b.as_str())).collect();
+    let foot = match &v.note {
+        Some(note) => (note.as_str(), [255, 196, 120, 255]),
+        None => ("Enter  go there or start it inside   ·   Up / Down  choose   ·   Esc  close", [120, 130, 152, 255]),
+    };
+    let head = 70.0 * ui;
+    let (b, rects) = draw_list(img, fonts, ui, head, &rows, Some(v.selected), foot);
+    let reg = &fonts.regular;
+    let size = 22.0 * ui;
+    let (x, y) = (b[0] + 28.0 * ui, b[1] + 44.0 * ui);
+    let room = b[2] - b[0] - 64.0 * ui;
+    if v.query.is_empty() {
+        art::draw_text(img, reg, "Search windows, tabs and programs", x, y, size, [112, 120, 140, 255]);
+        art::fill_round_rect(img, x - 1.0 * ui, y - 20.0 * ui, x + 1.0 * ui, y + 5.0 * ui, 1.0 * ui, [255, 196, 120, 255]);
+    } else {
+        // The end of a long query shows.
+        let mut q: &str = &v.query;
+        while art::text_width(reg, q, size) > room && !q.is_empty() {
+            let cut = q.char_indices().nth(1).map_or(q.len(), |(i, _)| i);
+            q = &q[cut..];
+        }
+        let tw = art::draw_text(img, reg, q, x, y, size, [245, 247, 252, 255]);
+        art::fill_round_rect(img, x + tw + 2.0 * ui, y - 20.0 * ui, x + tw + 4.0 * ui, y + 5.0 * ui, 1.0 * ui, [255, 196, 120, 255]);
+    }
+    art::fill_round_rect(img, b[0] + 18.0 * ui, b[1] + head - 8.0 * ui, b[2] - 18.0 * ui, b[1] + head - 7.0 * ui, 0.5, [255, 255, 255, 28]);
+    (b, rects)
+}
+
+fn draw_switcher(img: &mut image::RgbaImage, fonts: &Fonts, ui: f32, list: &[(String, String)], at: usize) {
+    let rows: Vec<(&str, &str, &str)> = list.iter().map(|(t, a)| ("", t.as_str(), a.as_str())).collect();
+    let foot = ("Tab  next   ·   Shift+Tab  back   ·   let go of Alt  switch", [120, 130, 152, 255]);
+    let head = 58.0 * ui;
+    let (b, _) = draw_list(img, fonts, ui, head, &rows, Some(at), foot);
+    art::draw_text(img, &fonts.bold, "Programs inside", b[0] + 28.0 * ui, b[1] + 38.0 * ui, 19.0 * ui, [245, 247, 252, 255]);
+}
+
 // ---------------------------------------------------------------- input
 
 struct Drag {
@@ -604,6 +661,10 @@ struct Drag {
     b: f64,
     s: f64,
     hist: VecDeque<(f64, DVec3)>,
+    /// Where and when the button went down: let go of at once, nearly
+    /// there, it was a click.
+    from: DVec2,
+    at: Instant,
 }
 
 #[derive(Default)]
@@ -613,7 +674,50 @@ struct Input {
     orbit: Option<DVec2>,
     drag: Option<Drag>,
     hover: Option<usize>,
+    mods: ModifiersState,
 }
+
+/// What starting a program came to.
+enum Started {
+    /// It started (or could not): what to tell.
+    Note(String),
+    /// It needs asking again (it closes something on the desktop): the
+    /// question.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Ask(String),
+}
+
+/// The character a key stands for as the black hole's keys go: the one it
+/// types or, if that is not Latin (another keyboard layout is on), the one
+/// it has on an English keyboard.
+fn key_char(physical: PhysicalKey, key: &Key) -> String {
+    let Key::Character(typed) = key else { return String::new() };
+    let typed = typed.to_lowercase();
+    if typed.is_ascii() {
+        return typed;
+    }
+    const LETTERS: [KeyCode; 26] = [
+        KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF, KeyCode::KeyG,
+        KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL, KeyCode::KeyM, KeyCode::KeyN,
+        KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR, KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU,
+        KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX, KeyCode::KeyY, KeyCode::KeyZ,
+    ];
+    let PhysicalKey::Code(code) = physical else { return typed };
+    if let Some(i) = LETTERS.iter().position(|&c| c == code) {
+        return ((b'a' + i as u8) as char).to_string();
+    }
+    match code {
+        KeyCode::Slash => "/".into(),
+        KeyCode::Minus => "-".into(),
+        KeyCode::Equal => "=".into(),
+        _ => typed,
+    }
+}
+
+/// The largest ray resolution below full (see App::lower_scale), and the
+/// shortest wait before full resolution is tried again, in seconds.
+const SPLIT_MAX: f32 = 0.75;
+const FULL_RETRY_MIN: f64 = 3.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Quality {
@@ -630,7 +734,7 @@ struct Running {
     renderer: Renderer,
     scene: Scene,
     look: Look,
-    loader: Option<Receiver<Incoming>>,
+    live: content::Live,
     hud: Hud,
     input: Input,
     quality: Quality,
@@ -644,6 +748,10 @@ struct Running {
     late_time: f64,
     ontime_time: f64,
     adjust_timer: f64,
+    /// When full resolution may be tried again (seconds since the start),
+    /// and how long to wait the next time it proves too slow.
+    full_retry: f64,
+    full_backoff: f64,
     fps_frames: u32,
     fps_timer: f64,
     fps: f32,
@@ -654,6 +762,16 @@ struct Running {
     /// Seconds of cinema mode's camera drift so far.
     drift: f64,
     cursor_icon: CursorIcon,
+    cursor_visible: bool,
+    /// Programs running inside the black hole.
+    apps: apps::Apps,
+    /// The search bar.
+    search: search::Search,
+    /// Alt+Tab: the programs' windows to switch between, the chosen one.
+    switcher: Option<(Vec<u32>, usize)>,
+    /// A key that asked whether to go ahead (moving Firefox inside), and
+    /// when: pressed again soon, it does.
+    asked: Option<(&'static str, Instant)>,
 }
 
 struct App {
@@ -667,7 +785,8 @@ impl App {
         let attrs = Window::default_attributes()
             .with_title("Black hole")
             .with_inner_size(LogicalSize::new(1600.0, 1000.0))
-            .with_maximized(true);
+            .with_maximized(true)
+            .with_window_icon(window_icon());
         // Wayland app id, so the compositor can tell this window apart.
         #[cfg(target_os = "linux")]
         let attrs = {
@@ -723,11 +842,18 @@ impl App {
         renderer.resize(config.width, config.height);
         let mut scene = Scene::new();
         scene.set_quasar_now(self.args.quasar);
-        let loader = Some(spawn_loader(self.fonts.clone(), self.args.clone()));
+        let live = content::Live::start(self.fonts.clone(), &self.args);
         let mut hud = Hud::new(config.width, config.height);
         hud.quasar = self.args.quasar;
         hud.cinema = self.args.cinema;
         hud.status = Some("Starting…".into());
+        let mut apps = apps::Apps::start(self.fonts.clone());
+        hud.inside = apps.socket().map(str::to_string);
+        for line in &self.args.run {
+            if let Err(e) = apps.launch(line) {
+                hud.toast(e);
+            }
+        }
         if let Some(info) = Some(adapter.get_info()) {
             hud.stats_text = format!("{} · {:?}", info.name, info.backend);
         }
@@ -748,11 +874,11 @@ impl App {
             renderer,
             scene,
             look: Look { cinema: self.args.cinema, ..Look::default() },
-            loader,
+            live,
             hud,
             input: Input::default(),
             quality: self.args.scale.map(Quality::Fixed).unwrap_or(Quality::Auto),
-            scale: self.args.scale.unwrap_or(0.6),
+            scale: self.args.scale.unwrap_or(1.0),
             gpu_ms: None,
             frame_ms: 16.7,
             cpu_ms: 0.0,
@@ -761,6 +887,8 @@ impl App {
             late_time: 0.0,
             ontime_time: 0.0,
             adjust_timer: 0.0,
+            full_retry: 0.0,
+            full_backoff: FULL_RETRY_MIN,
             fps_frames: 0,
             fps_timer: 0.0,
             fps: 0.0,
@@ -770,6 +898,11 @@ impl App {
             frame: 0,
             drift: 0.0,
             cursor_icon: CursorIcon::Default,
+            cursor_visible: true,
+            apps,
+            search: search::Search::default(),
+            switcher: None,
+            asked: None,
         })
     }
 }
@@ -794,10 +927,16 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let fonts = self.fonts.clone();
-        let args = self.args.clone();
         let Some(r) = self.run.as_mut() else { return };
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => r.quit(el),
+            WindowEvent::Focused(on) => {
+                r.apps.window_focus(on);
+                if !on {
+                    r.switch_cancel();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => r.input.mods = m.state(),
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     r.config.width = size.width;
@@ -832,8 +971,30 @@ impl ApplicationHandler for App {
                     eprintln!("[debug] mouse {button:?} {state:?} at {:.0},{:.0}", r.input.cursor.x, r.input.cursor.y);
                 }
                 r.last_input = Instant::now();
+                let code = apps::button_code(button);
+                // The search bar's: a click on a result chooses it, one
+                // beside the bar closes it.
+                if r.search.open {
+                    if state == ElementState::Pressed && button == MouseButton::Left {
+                        r.search_click();
+                    }
+                    return;
+                }
+                // A program's, if pressed on its contents (it is told where
+                // the pointer is right now first).
+                if state == ElementState::Pressed {
+                    r.track_pointer();
+                    if r.apps.press(code) {
+                        return;
+                    }
+                } else if r.apps.release(code) {
+                    return;
+                }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
+                        // A program's title bar gives it the keyboard; any
+                        // other click gives it back to the black hole.
+                        r.apps.set_focus(r.apps.on_bar());
                         if !r.begin_drag() {
                             r.input.orbit = Some(r.input.cursor);
                         }
@@ -851,6 +1012,21 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 r.last_input = Instant::now();
+                // On a program: it scrolls (Wayland's way round: positive is
+                // down; 15 pixels and 120 steps a notch).
+                let (dx, dy, steps) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        let (x, y) = (-x as f64, -y as f64);
+                        (x * 15.0, y * 15.0, Some(((x * 120.0).round() as i32, (y * 120.0).round() as i32)))
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let k = r.window.scale_factor();
+                        (-p.x / k, -p.y / k, None)
+                    }
+                };
+                if r.input.drag.is_none() && r.apps.scroll(dx, dy, steps) {
+                    return;
+                }
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y as f64,
                     MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
@@ -861,12 +1037,22 @@ impl ApplicationHandler for App {
                     r.scene.cam.t_dist *= (-y * 0.1).exp();
                 }
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { logical_key, state: ElementState::Pressed, repeat, .. }, .. } => {
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key, logical_key, state, repeat, text, .. }, .. } => {
                 r.last_input = Instant::now();
                 if debug() {
-                    eprintln!("[debug] key {logical_key:?}");
+                    eprintln!("[debug] key {logical_key:?} {state:?}");
                 }
-                r.key(el, &logical_key, repeat, &fonts, &args);
+                let pressed = state == ElementState::Pressed;
+                // The search bar's and Alt+Tab's first: they are over
+                // everything, programs included.
+                if r.ui_key(physical_key, &logical_key, text.as_deref(), pressed) {
+                    return;
+                }
+                // While a program has the keyboard, keys are its.
+                let typing = physical_key.to_scancode().is_some_and(|code| r.apps.key(code, pressed, repeat));
+                if pressed && !typing {
+                    r.key(el, physical_key, &logical_key, repeat);
+                }
             }
             _ => {}
         }
@@ -874,6 +1060,39 @@ impl ApplicationHandler for App {
 }
 
 impl Running {
+    /// Quits, unless programs are running inside: closing the black hole
+    /// closes them, so the first time only says so.
+    fn quit(&mut self, el: &ActiveEventLoop) {
+        if self.apps.may_quit() {
+            el.exit();
+        } else {
+            let n = self.apps.open();
+            self.hud.toast(format!(
+                "{n} program window{} open inside: quitting closes {}. Again to quit",
+                if n == 1 { " is" } else { "s are" },
+                if n == 1 { "it" } else { "them" }
+            ));
+        }
+    }
+
+    /// The panel under the pointer, and the point of it there.
+    fn pointer_target(&self, b: &scene::Basis, esc: f64, map: &[usize], geoms: &[scene::Geom]) -> Option<(usize, f64, f64)> {
+        if self.input.drag.is_some() || self.input.orbit.is_some() || !self.input.inside {
+            return None;
+        }
+        scene::pick(b.pos, b.ray(self.ndc(self.input.cursor)), esc, geoms).map(|h| (map[h.index], h.a, h.b))
+    }
+
+    /// Tells the programs where the pointer is now (before a click).
+    fn track_pointer(&mut self) {
+        let b = self.scene.cam.basis(self.aspect());
+        let esc = self.scene.escape_u(&b);
+        let (_, map, geoms) = self.scene.build(&b);
+        let over = self.pointer_target(&b, esc, &map, &geoms);
+        let ray = b.ray(self.ndc(self.input.cursor));
+        self.apps.track(&self.scene, &b, esc, ray, over);
+    }
+
     fn aspect(&self) -> f64 {
         self.config.width as f64 / self.config.height.max(1) as f64
     }
@@ -894,7 +1113,7 @@ impl Running {
         };
         let idx = map[hit.index];
         let p = &mut self.scene.panels[idx];
-        if matches!(p.motion, Motion::Falling { .. }) {
+        if matches!(p.motion, Motion::Falling { .. }) || p.leaving {
             return false;
         }
         p.motion = Motion::Held;
@@ -902,12 +1121,20 @@ impl Running {
         let t = self.start.elapsed().as_secs_f64();
         let mut hist = VecDeque::new();
         hist.push_back((t, p.pos));
-        self.input.drag = Some(Drag { panel: idx, a: hit.a, b: hit.b, s: hit.s, hist });
+        self.input.drag = Some(Drag { panel: idx, a: hit.a, b: hit.b, s: hit.s, hist, from: self.input.cursor, at: Instant::now() });
         true
     }
 
     fn end_drag(&mut self) {
         let Some(d) = self.input.drag.take() else { return };
+        let click = d.at.elapsed() < Duration::from_millis(400) && d.from.distance(self.input.cursor) < 6.0;
+        // A click on a tab: Firefox inside goes to it.
+        if click
+            && let Some(p) = self.scene.panels.get(d.panel).filter(|p| p.kind == scene::Kind::Tab)
+            && let Err(note) = self.open_tab(p.source)
+        {
+            self.hud.toast(note);
+        }
         let Some(p) = self.scene.panels.get_mut(d.panel) else { return };
         let (t1, p1) = *d.hist.back().unwrap();
         let (t0, p0) = d
@@ -927,21 +1154,23 @@ impl Running {
         }
     }
 
-    fn key(&mut self, el: &ActiveEventLoop, key: &Key, repeat: bool, fonts: &Arc<Fonts>, args: &Args) {
-        let ch = match key {
-            Key::Character(s) => s.to_lowercase(),
-            _ => String::new(),
-        };
+    fn key(&mut self, el: &ActiveEventLoop, physical: PhysicalKey, key: &Key, repeat: bool) {
+        let ch = key_char(physical, key);
         match (key, ch.as_str()) {
-            (Key::Named(NamedKey::Escape), _) => {
+            (_, "/") if !repeat => self.search_open(),
+            (Key::Named(NamedKey::Escape), _) if !repeat => {
                 if self.hud.help {
                     self.hud.help = false;
                     self.hud.dirty = true;
                 } else {
-                    el.exit();
+                    self.quit(el);
                 }
             }
-            (_, "q") => el.exit(),
+            (_, "q") if !repeat => self.quit(el),
+            (_, "t") if !repeat => match self.apps.launch_terminal() {
+                Ok(note) | Err(note) => self.hud.toast(note),
+            },
+            (_, "w") if !repeat => self.firefox_key(),
             (Key::Named(NamedKey::F1), _) | (_, "h") | (_, "?") => {
                 self.hud.help = !self.hud.help;
                 self.hud.dirty = true;
@@ -955,10 +1184,7 @@ impl Running {
                 self.hud.toast("Layout reset");
             }
             (_, "c") if !repeat => {
-                if self.loader.is_none() {
-                    let mut a = args.clone();
-                    a.demo = args.demo;
-                    self.loader = Some(spawn_loader(fonts.clone(), a));
+                if self.live.capture_again() {
                     self.hud.status = Some("Capturing…".into());
                     self.hud.dirty = true;
                 }
@@ -1040,26 +1266,395 @@ impl Running {
         }
     }
 
-    fn poll_loader(&mut self) {
-        let Some(rx) = &self.loader else { return };
-        let mut done = None;
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                Incoming::Status(s) => {
-                    self.hud.status = Some(s);
-                    self.hud.dirty = true;
+    // ------------------------------------------------------------ search, Alt+Tab
+
+    /// Keys for the search bar and Alt+Tab, before anything else sees them:
+    /// true if one took the key. Key releases go on, for programs to hear
+    /// of keys they had.
+    fn ui_key(&mut self, physical: PhysicalKey, logical: &Key, text: Option<&str>, pressed: bool) -> bool {
+        let mods = self.input.mods;
+        let alt = matches!(physical, PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight));
+        if self.switcher.is_some() {
+            if alt && !pressed {
+                self.switch_commit();
+            }
+            // Shift goes on: with Alt it may switch the keyboard layout (as it
+            // then does on the desktop), and programs inside keep in step.
+            if matches!(physical, PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight)) {
+                return false;
+            }
+            if pressed {
+                match logical {
+                    Key::Named(NamedKey::Tab) => self.switch_step(if mods.shift_key() { -1 } else { 1 }),
+                    Key::Named(NamedKey::ArrowRight | NamedKey::ArrowDown) => self.switch_step(1),
+                    Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowUp) => self.switch_step(-1),
+                    Key::Named(NamedKey::Enter) => self.switch_commit(),
+                    Key::Named(NamedKey::Escape) => self.switch_cancel(),
+                    _ => {}
                 }
-                Incoming::Done { panels, note } => done = Some((panels, note)),
+            }
+            return pressed;
+        }
+        if pressed && mods.alt_key() && !mods.control_key() && !mods.super_key() {
+            match logical {
+                Key::Named(NamedKey::Tab) => {
+                    self.apps.alt_taken();
+                    self.switch_start(mods.shift_key());
+                    return true;
+                }
+                Key::Named(NamedKey::Space) => {
+                    self.apps.alt_taken();
+                    if self.search.open {
+                        self.search_close();
+                    } else {
+                        self.search_open();
+                    }
+                    return true;
+                }
+                _ => {}
             }
         }
-        if let Some((panels, note)) = done {
-            self.input.drag = None;
-            self.input.hover = None;
-            install(&self.renderer, &mut self.scene, panels);
-            self.hud.status = None;
-            self.hud.toast(note);
-            self.loader = None;
+        if !self.search.open || !pressed {
+            return false;
         }
+        match logical {
+            Key::Named(NamedKey::Escape) => self.search_close(),
+            Key::Named(NamedKey::Enter) => self.search_choose(),
+            Key::Named(NamedKey::ArrowDown) => self.search.step(1),
+            Key::Named(NamedKey::ArrowUp) => self.search.step(-1),
+            Key::Named(NamedKey::Tab) => self.search.step(if mods.shift_key() { -1 } else { 1 }),
+            Key::Named(NamedKey::Backspace) if mods.control_key() => {
+                self.search.query.clear();
+                self.search.refresh();
+            }
+            Key::Named(NamedKey::Backspace) => self.search.backspace(),
+            _ => {
+                if let Some(t) = text.filter(|_| !mods.control_key() && !mods.alt_key() && !mods.super_key()) {
+                    self.search.type_text(t);
+                }
+            }
+        }
+        self.show_search();
+        true
+    }
+
+    fn search_open(&mut self) {
+        self.switch_cancel();
+        let order = self.apps.windows_by_recency(&self.scene);
+        self.search.open(&self.scene, &order);
+        // Programs open on the desktop say so (Firefox and Discord can move).
+        #[cfg(target_os = "linux")]
+        {
+            let running = desktop::running_outside();
+            self.search.note_programs(|p| {
+                let name = search::program_of(&p.exec);
+                let movable = matches!(name.as_str(), "firefox" | "firefox-esr" | "firefox-bin")
+                    || desktop::electron_names(&name).is_some();
+                desktop::is_running(&running, &name).then(|| {
+                    if movable { "open on your desktop: Enter moves it here" } else { "open on your desktop" }.to_string()
+                })
+            });
+        }
+        self.hud.help = false;
+        self.show_search();
+    }
+
+    fn search_close(&mut self) {
+        self.search.close();
+        self.show_search();
+    }
+
+    /// Shows the search bar as it is now.
+    fn show_search(&mut self) {
+        self.hud.search = self.search.open.then(|| SearchView {
+            query: self.search.query.clone(),
+            rows: self.search.results().map(|e| (e.tag, e.title.clone(), e.detail.clone())).collect(),
+            selected: self.search.selected,
+            note: self.search.confirm.as_ref().map(|(_, n)| n.clone()),
+        });
+        self.hud.dirty = true;
+    }
+
+    /// A click while the search bar is open.
+    fn search_click(&mut self) {
+        let (x, y) = (self.input.cursor.x as f32, self.input.cursor.y as f32);
+        let inside = |r: &[f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        if let Some(k) = self.hud.search_rows.iter().position(inside) {
+            if k != self.search.selected {
+                self.search.selected = k;
+                self.search.confirm = None;
+            }
+            self.search_choose();
+        } else if !inside(&self.hud.search_box) {
+            self.search_close();
+        }
+    }
+
+    /// Goes to the chosen result: a program's window gets the keyboard, a
+    /// panel comes in front of you, a program starts inside.
+    fn search_choose(&mut self) {
+        let Some(e) = self.search.chosen().cloned() else { return };
+        match e.found {
+            search::Found::Panel(Source::App(id)) => {
+                self.search_close();
+                self.go_to_window(id);
+            }
+            search::Found::Panel(source) => {
+                self.search_close();
+                // A tab: Firefox inside goes to it, if it is there.
+                if matches!(source, Source::Session(_) | Source::Tab(_)) && self.open_tab(source).is_ok() {
+                    return;
+                }
+                if let Some(i) = self.scene.panels.iter().position(|p| p.source == source && !p.leaving && !p.dead) {
+                    let b = self.scene.cam.basis(self.aspect());
+                    self.scene.bring_forward(i);
+                    self.scene.raise(i, &b);
+                    self.apps.set_focus(None);
+                }
+            }
+            search::Found::Program(program) => {
+                let again = matches!(&self.search.confirm, Some((search::Found::Program(q), _)) if *q == program);
+                match self.start_program(&program, again) {
+                    Started::Note(note) => {
+                        self.search_close();
+                        self.hud.toast(note);
+                    }
+                    Started::Ask(question) => {
+                        self.search.confirm = Some((search::Found::Program(program), question));
+                        self.show_search();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Has the Firefox inside switch to the tab a panel shows, and gives its
+    /// window the keyboard. Only for the tabs of a Firefox inside: those of a
+    /// Firefox on the desktop are never switched. What to tell if it cannot.
+    #[cfg(not(target_os = "linux"))]
+    fn open_tab(&mut self, _source: Source) -> Result<(), String> {
+        Err("Tabs can be switched to in a Firefox inside the black hole, which needs Linux".into())
+    }
+
+    /// Has the Firefox inside switch to the tab a panel shows, and gives its
+    /// window the keyboard. Only for the tabs of a Firefox inside: those of a
+    /// Firefox on the desktop are never switched. What to tell if it cannot.
+    #[cfg(target_os = "linux")]
+    fn open_tab(&mut self, source: Source) -> Result<(), String> {
+        let elsewhere = || {
+            if desktop::firefox_on_desktop().is_some() {
+                "That tab is in Firefox on your desktop: W moves Firefox here, and then a click on a tab goes to it"
+            } else {
+                "That tab is from Firefox's last session, and Firefox is not open: W starts it here"
+            }
+            .to_string()
+        };
+        let Some((place, title)) = self.live.tab_place(source) else { return Err(elsewhere()) };
+        if !self.apps.socket().is_some_and(|s| desktop::profile_inside(&place.profile, s)) {
+            return Err(elsewhere());
+        }
+        // Its window: the one showing what the file says that window shows;
+        // else the one opened in its place (Firefox opens them in the
+        // file's order).
+        let wins = self.apps.windows_where(|a| a.contains("firefox"));
+        let shows = |t: &String| !place.window_shows.is_empty() && t.starts_with(&place.window_shows);
+        let app = match wins.as_slice() {
+            [] => return Err("Firefox has no window inside".into()),
+            [(a, _)] => *a,
+            many => many.iter().find(|(_, t)| shows(t)).or(many.get(place.window)).unwrap_or(&many[0]).0,
+        };
+        self.go_to_window(app);
+        // Already shown (or one of the same title: no telling them apart).
+        if !title.is_empty() && self.apps.title_of(app).is_some_and(|t| t.starts_with(&title)) {
+            return Ok(());
+        }
+        let (Some(item), Some(tab)) = (place.item, place.tab) else {
+            return Err("That tab is in a collapsed tab group: open the group in Firefox first".into());
+        };
+        if debug() {
+            eprintln!("[debug] switching window {app} to tab item {item} (tab {tab} of {})", place.tabs);
+        }
+        self.apps.switch_tab(app, item, tab, place.tabs, title, (place.before, place.after));
+        Ok(())
+    }
+
+    /// Gives window `app` inside the keyboard, bringing it in front of you
+    /// if it is out of sight or behind another.
+    fn go_to_window(&mut self, app: u32) {
+        if debug() {
+            eprintln!("[debug] go to window {app}");
+        }
+        let b = self.scene.cam.basis(self.aspect());
+        if let Some(i) = self.scene.panels.iter().position(|p| p.source == Source::App(app) && !p.leaving && !p.dead) {
+            if !self.scene.in_sight(i, &b) {
+                self.scene.bring_forward(i);
+            }
+            self.scene.raise(i, &b);
+        }
+        self.apps.set_focus(Some(app));
+    }
+
+    /// W: Firefox inside. If it is open on the desktop, W again within a
+    /// few seconds moves it inside.
+    fn firefox_key(&mut self) {
+        let again = self.asked.take().is_some_and(|(what, at)| what == "firefox" && at.elapsed() < Duration::from_secs(8));
+        match self.start_firefox(again, "W again") {
+            Started::Note(note) => self.hud.toast(note),
+            Started::Ask(question) => {
+                self.asked = Some(("firefox", Instant::now()));
+                self.hud.toast(question);
+            }
+        }
+    }
+
+    /// Firefox inside: its window there gets the keyboard; or, if it is open
+    /// on the desktop, it moves inside (when `again` says to go ahead, after
+    /// asking with `how_again`); or it starts.
+    fn start_firefox(&mut self, again: bool, how_again: &str) -> Started {
+        if let Some(id) = self.apps.window_of(|a| a.contains("firefox")) {
+            self.go_to_window(id);
+            return Started::Note("Firefox is inside: Ctrl+N in it opens another window".into());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ff) = desktop::firefox_on_desktop() {
+            if !again {
+                return Started::Ask(format!(
+                    "Firefox is open on your desktop. {how_again} moves it here: it closes there and opens inside with all your tabs"
+                ));
+            }
+            return Started::Note(self.apps.move_inside(ff).unwrap_or_else(|e| e));
+        }
+        let _ = (again, how_again);
+        Started::Note(self.apps.launch_firefox().unwrap_or_else(|e| e))
+    }
+
+    /// Starts a program inside (or, for Firefox and Discord, goes to the one
+    /// there or moves the desktop's inside). `again`: asked a second time, to
+    /// go ahead with what was asked about.
+    fn start_program(&mut self, program: &search::Program, again: bool) -> Started {
+        // Not through the session bus, which would start it on the desktop.
+        let direct = search::direct_command(&program.exec);
+        let exec = direct.as_deref().unwrap_or(&program.exec);
+        let name = search::program_of(exec);
+        if matches!(name.as_str(), "firefox" | "firefox-esr" | "firefox-bin") {
+            return self.start_firefox(again, "Enter again");
+        }
+        #[cfg(target_os = "linux")]
+        if desktop::electron_names(&name).is_some() {
+            let key = if name.to_lowercase().contains("vesktop") { "vesktop" } else { "discord" };
+            if let Some(id) = self.apps.window_of(|a| a.to_lowercase().contains(key)) {
+                self.go_to_window(id);
+                return Started::Note(format!("{} is inside", program.name));
+            }
+            if let Some(d) = desktop::electron_on_desktop(exec, &program.name) {
+                if !again {
+                    return Started::Ask(format!(
+                        "{} is open on your desktop. Enter again moves it here: it closes there and opens inside, still signed in",
+                        program.name
+                    ));
+                }
+                return Started::Note(self.apps.move_inside(d).unwrap_or_else(|e| e));
+            }
+            let words = desktop::wayland_words(exec);
+            let r = self.apps.launch_words(&words).map(|()| format!("Starting {} inside", program.name));
+            return Started::Note(r.unwrap_or_else(|e| e));
+        }
+        let result = match name.as_str() {
+            "kitty" | "foot" | "alacritty" if !program.terminal => self.apps.launch_terminal_named(exec),
+            _ if program.terminal => self.apps.launch_in_terminal(exec, &program.name),
+            _ => self.apps.launch(exec).map(|()| {
+                #[cfg(target_os = "linux")]
+                let outside = desktop::is_running(&desktop::running_outside(), &name);
+                #[cfg(not(target_os = "linux"))]
+                let outside = false;
+                let also = if outside { ". It is open on your desktop too, so its window may open there" } else { "" };
+                format!("Starting {} inside{also}", program.name)
+            }),
+        };
+        Started::Note(result.unwrap_or_else(|e| e))
+    }
+
+    /// Alt+Tab: shows the programs' windows, the one that had the keyboard
+    /// before the one that has it now chosen (back from the last with Shift).
+    fn switch_start(&mut self, back: bool) {
+        if self.search.open {
+            self.search_close();
+        }
+        let order = self.apps.windows_by_recency(&self.scene);
+        if order.is_empty() {
+            self.hud.toast("No programs inside yet: T starts a terminal, W Firefox, / finds others");
+            return;
+        }
+        let current = self.apps.focused().is_some_and(|f| order.first() == Some(&f));
+        let n = order.len();
+        let at = if back { n - 1 } else if current { 1 % n } else { 0 };
+        self.switcher = Some((order, at));
+        self.show_switcher();
+    }
+
+    fn switch_step(&mut self, by: i32) {
+        if let Some((order, at)) = &mut self.switcher {
+            *at = (*at as i32 + by).rem_euclid(order.len() as i32) as usize;
+        }
+        self.show_switcher();
+    }
+
+    fn switch_commit(&mut self) {
+        if let Some((order, at)) = self.switcher.take()
+            && let Some(&app) = order.get(at)
+        {
+            self.go_to_window(app);
+        }
+        self.show_switcher();
+    }
+
+    fn switch_cancel(&mut self) {
+        if self.switcher.take().is_some() {
+            self.show_switcher();
+        }
+    }
+
+    fn show_switcher(&mut self) {
+        self.hud.switcher = self.switcher.as_ref().map(|(order, at)| {
+            let list = order
+                .iter()
+                .map(|&a| {
+                    let p = self.scene.panels.iter().find(|p| p.source == Source::App(a));
+                    p.map_or_else(|| (format!("window {a}"), String::new()), |p| (p.title.clone(), p.label.clone()))
+                })
+                .collect();
+            (list, *at)
+        });
+        self.hud.dirty = true;
+    }
+
+    fn poll_live(&mut self) {
+        for notice in self.live.poll(&mut self.scene, &self.renderer) {
+            match notice {
+                content::Notice::Status(s) => {
+                    self.hud.status = s;
+                    self.hud.dirty = true;
+                }
+                content::Notice::Toast(t) => self.hud.toast(t),
+                content::Notice::Replaced => {
+                    self.input.drag = None;
+                    self.input.hover = None;
+                }
+            }
+        }
+    }
+
+    /// Removes panels that have faded away, keeping the input's hold on the
+    /// others.
+    fn reap(&mut self) {
+        let Some(map) = self.scene.reap() else { return };
+        let at = |i: usize| map.get(i).copied().flatten();
+        match self.input.drag.as_mut().map(|d| (at(d.panel), d)) {
+            Some((Some(i), d)) => d.panel = i,
+            Some((None, _)) => self.input.drag = None,
+            None => {}
+        }
+        self.input.hover = self.input.hover.and_then(at);
     }
 
     /// Automatic quality: keeps the GPU work per frame at a share of the
@@ -1086,11 +1681,10 @@ impl Running {
         let Some(ms) = self.gpu_ms else {
             // No GPU timer: steer by the frame time alone.
             if late {
-                self.scale *= 0.93;
+                self.lower_scale(0.93);
             } else if self.frame_ms < self.period_ms * 1.08 {
-                self.scale *= 1.01;
+                self.raise_scale(1.01);
             }
-            self.scale = self.scale.clamp(0.35, 1.0);
             return;
         };
         if self.late_time > 1.0 && ms < self.period_ms * self.budget * 1.1 {
@@ -1103,11 +1697,41 @@ impl Running {
         let target = self.period_ms * self.budget;
         // Trace cost grows with the square of the scale.
         if ms > target * 1.06 {
-            self.scale *= (target / ms).sqrt().clamp(0.8, 0.98);
+            self.lower_scale((target / ms).sqrt().clamp(0.8, 0.98));
+        } else if self.scale >= 1.0 {
+            // Full resolution holds: the next time it is given up, try it
+            // again sooner.
+            self.full_backoff = (self.full_backoff * 0.9).max(FULL_RETRY_MIN);
         } else if ms < target * 0.85 {
-            self.scale *= (target / ms).sqrt().clamp(1.0, 1.04);
+            self.raise_scale((target / ms).sqrt().clamp(1.0, 1.04));
         }
-        self.scale = self.scale.clamp(0.35, 1.0);
+    }
+
+    // At full resolution the tracer shades what its rays hit itself, and
+    // the composite pass is left out: that costs about what SPLIT_MAX of
+    // full resolution does with it. So the scale is either 1 or at most
+    // that, and full resolution is tried whenever the scale has reached
+    // SPLIT_MAX with time to spare, less often each time it proves too
+    // slow.
+    fn lower_scale(&mut self, by: f32) {
+        if self.scale >= 1.0 {
+            self.scale = SPLIT_MAX;
+            self.full_retry = self.start.elapsed().as_secs_f64() + self.full_backoff;
+            self.full_backoff = (self.full_backoff * 2.0).min(60.0);
+        } else {
+            self.scale = (self.scale * by).max(0.35);
+        }
+    }
+
+    fn raise_scale(&mut self, by: f32) {
+        let up = self.scale * by;
+        if up <= SPLIT_MAX {
+            self.scale = up;
+        } else if self.scale < SPLIT_MAX {
+            self.scale = SPLIT_MAX;
+        } else if self.start.elapsed().as_secs_f64() >= self.full_retry {
+            self.scale = 1.0;
+        }
     }
 
     fn frame_tick(&mut self, fonts: &Fonts) {
@@ -1116,10 +1740,19 @@ impl Running {
         let dt = (now - self.last).as_secs_f64().min(0.1);
         self.last = now;
         let t = self.start.elapsed().as_secs_f64();
-        self.poll_loader();
+        self.poll_live();
+        for note in self.apps.poll(&mut self.scene, &mut self.renderer) {
+            self.hud.toast(note);
+        }
+        // Where programs' windows show at their own size: one pixel of them
+        // on one of the screen (in logical pixels).
+        let logical_h = self.config.height as f64 / self.window.scale_factor().max(0.5);
+        self.scene.aspect = self.aspect();
+        self.scene.near = 6.4 / art::WIN_TEX as f64 * logical_h / (2.0 * (self.scene.cam.fov_y * 0.5).tan());
 
         // Camera drifts slowly round when left alone.
-        let idle = self.last_input.elapsed().as_secs_f64() > 6.0;
+        // Not while a program has the keyboard: its window would drift away.
+        let idle = self.last_input.elapsed().as_secs_f64() > 6.0 && !self.apps.typing();
         if self.scene.auto_orbit && idle && self.input.drag.is_none() && self.input.orbit.is_none() {
             self.scene.cam.t_yaw += dt * 0.035;
             // In cinema mode it also rises and sinks (6 degrees either way,
@@ -1132,6 +1765,7 @@ impl Running {
         }
 
         self.scene.update(dt);
+        self.reap();
         let step = (dt / CINEMA_SECONDS) as f32;
         let target = if self.look.cinema { 1.0 } else { 0.0 };
         self.look.letterbox += (target - self.look.letterbox).clamp(-step, step);
@@ -1163,12 +1797,12 @@ impl Running {
 
         let (panels, map, geoms) = self.scene.build(&b);
 
-        // Hover highlight and cursor shape.
-        let hover = if self.input.drag.is_none() && self.input.orbit.is_none() && self.input.inside {
-            scene::pick(b.pos, b.ray(self.ndc(self.input.cursor)), esc, &geoms).map(|h| map[h.index])
-        } else {
-            None
-        };
+        // Hover highlight and cursor shape; the pointer goes to the program
+        // it is on (no highlight there: it is being used).
+        let over = self.pointer_target(&b, esc, &map, &geoms);
+        self.apps.track(&self.scene, &b, esc, b.ray(self.ndc(self.input.cursor)), over);
+        let program = self.apps.pointer_shape();
+        let hover = over.map(|(i, _, _)| i).filter(|_| program.is_none());
         self.input.hover = hover;
         let dragging = self.input.drag.as_ref().map(|d| d.panel);
         for (i, p) in self.scene.panels.iter_mut().enumerate() {
@@ -1182,15 +1816,21 @@ impl Running {
             p.highlight += (target - p.highlight) * (1.0 - (-dt * 12.0).exp()) as f32;
         }
         let icon = if dragging.is_some() {
-            CursorIcon::Grabbing
+            Some(CursorIcon::Grabbing)
         } else if self.input.orbit.is_some() {
-            CursorIcon::AllScroll
+            Some(CursorIcon::AllScroll)
+        } else if let Some(shape) = program {
+            shape
         } else if hover.is_some() {
-            CursorIcon::Grab
+            Some(CursorIcon::Grab)
         } else {
-            CursorIcon::Default
+            Some(CursorIcon::Default)
         };
-        if icon != self.cursor_icon {
+        if icon.is_some() != self.cursor_visible {
+            self.cursor_visible = icon.is_some();
+            self.window.set_cursor_visible(self.cursor_visible);
+        }
+        if let Some(icon) = icon.filter(|&i| i != self.cursor_icon) {
             self.window.set_cursor(icon);
             self.cursor_icon = icon;
         }
@@ -1282,6 +1922,7 @@ impl Running {
         let encode_start = Instant::now();
         self.renderer.queue.present(frame);
         self.renderer.after_submit();
+        self.apps.frame(&self.scene);
         self.frame += 1;
         let cpu = (cpu_before + encode_start.elapsed()).as_secs_f32() * 1000.0;
         self.cpu_ms += (cpu - self.cpu_ms) * 0.1;
@@ -1290,7 +1931,10 @@ impl Running {
 
 // ---------------------------------------------------------------- offscreen
 
-fn offscreen(a: &Args, fonts: &Fonts) {
+const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// A renderer without a window, for still renders, benchmarks and tests.
+fn headless_renderer() -> Renderer {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -1305,10 +1949,51 @@ fn offscreen(a: &Args, fonts: &Fonts) {
     let info = adapter.get_info();
     eprintln!("GPU: {} ({:?})", info.name, info.backend);
     let (device, queue, timestamps) = request_device(&adapter);
-    let format = wgpu::TextureFormat::Rgba8Unorm;
     let t0 = Instant::now();
-    let mut r = Renderer::new(device, queue, format, timestamps);
+    let r = Renderer::new(device, queue, HEADLESS_FORMAT, timestamps);
     eprintln!("assets built in {:.2}s", t0.elapsed().as_secs_f64());
+    r
+}
+
+/// Starts the --run programs inside and waits until each has a window on a
+/// panel (and a moment more, for what they draw first), for a --shot.
+fn show_programs(a: &Args, r: &mut Renderer, scene: &mut Scene, fonts: &Arc<Fonts>) -> apps::Apps {
+    let mut apps = apps::Apps::start(fonts.clone());
+    for line in &a.run {
+        if let Err(e) = apps.launch(line) {
+            fatal(&e);
+        }
+    }
+    let (w, h) = a.size;
+    scene.aspect = w as f64 / h as f64;
+    scene.near = 6.4 / art::WIN_TEX as f64 * h as f64 / (2.0 * (scene.cam.fov_y * 0.5).tan());
+    let start = Instant::now();
+    let mut all_since = None;
+    while start.elapsed() < Duration::from_secs(40) {
+        for note in apps.poll(scene, r) {
+            eprintln!("{note}");
+        }
+        apps.frame(scene);
+        let shown = scene.panels.iter().filter(|p| p.is_app()).count();
+        if shown >= a.run.len() {
+            let since = *all_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(2500) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let shown = scene.panels.iter().filter(|p| p.is_app()).count();
+    eprintln!("{shown} program window(s) shown after {:.1}s", start.elapsed().as_secs_f64());
+    for p in scene.panels.iter_mut().filter(|p| p.is_app()) {
+        p.appear = 1.0;
+        p.fade = 1.0;
+    }
+    apps
+}
+
+fn offscreen(a: &Args, fonts: &Arc<Fonts>) {
+    let mut r = headless_renderer();
     if a.bench.is_some() {
         r.enable_profiling();
     }
@@ -1328,10 +2013,13 @@ fn offscreen(a: &Args, fonts: &Fonts) {
         scene.cam.dist = d;
         scene.cam.t_dist = d;
     }
-    let (panels, note) = load_content(fonts, a, &mut |s| eprintln!("{s}"));
+    let (panels, note) =
+        content::load_content(fonts, a, true, true, &mut std::collections::HashMap::new(), &mut |s| eprintln!("{s}"));
     eprintln!("content: {note}");
-    install(&r, &mut scene, panels);
+    content::install(&r, &mut scene, panels);
     scene.settle();
+    // Programs inside (they close when this returns).
+    let _apps = (!a.run.is_empty()).then(|| show_programs(a, &mut r, &mut scene, fonts));
     scene.time = a.time;
     scene.set_quasar_now(a.quasar);
     if a.switch {
@@ -1371,7 +2059,7 @@ fn offscreen(a: &Args, fonts: &Fonts) {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: HEADLESS_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
         texture_binding_view_dimension: None,
@@ -1475,7 +2163,38 @@ fn offscreen(a: &Args, fonts: &Fonts) {
     }
 }
 
+/// The release .exe on Windows has no console of its own: show command-line
+/// output in the one it was started from.
+fn attach_console() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // Started by Firefox, for the Black hole extension.
+    if ipc::is_host(&raw) {
+        ipc::run_host();
+    }
+    if raw.iter().any(|a| matches!(a.as_str(), "--install" | "--uninstall" | "-h" | "--help")) {
+        attach_console();
+    }
+    match raw.first().map(String::as_str) {
+        Some(cmd @ ("--install" | "--uninstall")) => {
+            let r = if cmd == "--install" { install::install() } else { install::uninstall() };
+            match r {
+                Ok(msg) => {
+                    println!("{}:\n{msg}", if cmd == "--install" { "Installed" } else { "Removed" });
+                    std::process::exit(0)
+                }
+                Err(e) => fatal(&e),
+            }
+        }
+        _ => {}
+    }
     let args = parse_args();
     let fonts = Arc::new(Fonts::load());
     if !fonts.ok() {

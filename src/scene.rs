@@ -49,11 +49,30 @@ pub fn step_size(u: f64, du: f64) -> f64 {
 
 /// Real seconds an object takes to fade at the horizon.
 const FALL_SECONDS: f64 = 3.2;
+/// Real seconds a panel takes to fade away when its window or tab closes.
+const LEAVE_SECONDS: f32 = 0.7;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Window,
     Tab,
+}
+
+/// What a panel shows, so it can be kept up to date.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Source {
+    /// A picture only: the demo panels.
+    Static,
+    /// A real window: niri's window id, or the HWND on Windows.
+    Window(u64),
+    /// A Firefox tab, by the extension's tab id.
+    Tab(u64),
+    /// A Firefox tab read from the session file, by a key made from its
+    /// title and site.
+    Session(u64),
+    /// A window of a program running inside the black hole: live, and used
+    /// through its panel.
+    App(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,10 +91,13 @@ pub enum Motion {
 
 pub struct PanelObj {
     pub kind: Kind,
+    pub source: Source,
     pub layer: u32,
     pub uv_scale: [f32; 2],
     pub half: DVec2,
     pub title: String,
+    /// What the picture was drawn from (title, app, site), to notice changes.
+    pub label: String,
     pub pos: DVec3,
     pub vel: DVec3,
     pub motion: Motion,
@@ -88,8 +110,52 @@ pub struct PanelObj {
     /// to wait its turn.
     pub appear: f32,
     pub gone: bool,
+    /// Its window or tab has closed: it fades away, then is `dead`.
+    pub leaving: bool,
+    /// To be removed from the scene (see `reap`).
+    pub dead: bool,
     pub phase: f64,
-    pub slot: usize,
+}
+
+/// What a new panel shows and how big it is.
+pub struct PanelSpec {
+    pub kind: Kind,
+    pub source: Source,
+    /// Its picture's layer in the GPU texture array of its kind.
+    pub layer: u32,
+    pub uv_scale: [f32; 2],
+    pub half: DVec2,
+    pub title: String,
+    pub label: String,
+}
+
+/// Where window number `rank` of `n` lives: on an arc behind the hole as
+/// seen from the camera (`side`, `back`), fanning out from the middle.
+fn window_home(rank: usize, n: usize, side: DVec3, back: DVec3) -> DVec3 {
+    let n = n.max(1) as f64;
+    let k = rank as f64;
+    // Fan out from the middle: 0, +1, -1, +2, -2 ...
+    let order = if rank % 2 == 1 { (k + 1.0) / 2.0 } else { -k / 2.0 };
+    let spread = (n - 1.0).max(1.0);
+    let theta = order / spread * 2.0 * 1.35_f64.min(0.35 * n);
+    let radius = 17.0 + 1.5 * (k % 2.0);
+    let height = 4.2 + 1.4 * ((k * 1.7).sin());
+    side * (theta.sin() * radius) + back * (theta.cos() * radius) + DVec3::Y * height
+}
+
+/// Tab number `i` of `n`: a place in a belt of inclined orbits, and the
+/// velocity that keeps it on its orbit.
+fn tab_home(i: usize, n: usize) -> (DVec3, DVec3) {
+    let n = n.max(1) as f64;
+    let r = 9.5 + 6.5 * (i as f64 / n) + 0.8 * hash01(i, 7);
+    let incl = (0.10 + 0.22 * hash01(i, 8)) * if i % 2 == 0 { 1.0 } else { -1.0 };
+    let node = hash01(i, 9) * std::f64::consts::TAU;
+    let ph = (i as f64 / n) * std::f64::consts::TAU * 2.618 + hash01(i, 10);
+    let nodev = DVec3::new(node.cos(), 0.0, node.sin());
+    let w = DVec3::new(-node.sin(), 0.0, node.cos()) * incl.cos() + DVec3::Y * incl.sin();
+    let pos = (nodev * ph.cos() + w * ph.sin()) * r;
+    let vel = (w * ph.cos() - nodev * ph.sin()) * circular_speed(r);
+    (pos, vel)
 }
 
 // ---------------------------------------------------------------- camera
@@ -185,6 +251,17 @@ impl Geom {
 }
 
 impl PanelObj {
+    /// It shows a window of a program running inside the black hole.
+    pub fn is_app(&self) -> bool {
+        matches!(self.source, Source::App(_))
+    }
+
+    /// A program's window someone has put somewhere (or is moving): it is
+    /// not rearranged.
+    pub fn in_use(&self) -> bool {
+        self.is_app() && !self.gone && matches!(self.motion, Motion::Parked { .. } | Motion::Held)
+    }
+
     /// Size factor while appearing: grows in with a slight overshoot.
     pub fn appear_scale(&self) -> f64 {
         let x = (self.appear as f64).clamp(0.0, 1.0) - 1.0;
@@ -199,6 +276,37 @@ impl PanelObj {
             _ => 1.0,
         }
     }
+}
+
+/// Where a panel at `pos` of half size `half` shows from `b`: its middle
+/// and half sizes in halves of the view, and how far it is ahead.
+struct OnScreen {
+    x: f64,
+    y: f64,
+    hw: f64,
+    hh: f64,
+    z: f64,
+}
+
+impl OnScreen {
+    fn area(&self) -> f64 {
+        4.0 * self.hw * self.hh
+    }
+
+    fn overlap(&self, o: &OnScreen) -> f64 {
+        let ox = ((self.x + self.hw).min(o.x + o.hw) - (self.x - self.hw).max(o.x - o.hw)).max(0.0);
+        let oy = ((self.y + self.hh).min(o.y + o.hh) - (self.y - self.hh).max(o.y - o.hh)).max(0.0);
+        ox * oy
+    }
+}
+
+fn on_screen(b: &Basis, pos: DVec3, half: DVec2) -> Option<OnScreen> {
+    let d = pos - b.pos;
+    let z = d.dot(b.fwd);
+    (z > 0.1).then(|| {
+        let (sx, sy) = (z * b.tan_half * b.aspect, z * b.tan_half);
+        OnScreen { x: d.dot(b.right) / sx, y: d.dot(b.up) / sy, hw: half.x / sx, hh: half.y / sy, z }
+    })
 }
 
 pub fn geom(p: &PanelObj, b: &Basis) -> Geom {
@@ -347,6 +455,24 @@ pub fn pick(cam: DVec3, dir: DVec3, esc_u: f64, geoms: &[Geom]) -> Option<Hit> {
     best
 }
 
+/// Where the (bent) ray first crosses the plane of panel `g`, inside the
+/// panel or not, in the panel's coordinates: for a pointer that has left a
+/// program's window while holding a button down on it.
+pub fn cross(cam: DVec3, dir: DVec3, esc_u: f64, g: &Geom) -> Option<(f64, f64)> {
+    let mut found = None;
+    march(cam, dir, esc_u, |seg| {
+        let s0 = g.normal.dot(seg.p0) - g.d;
+        let s1 = g.normal.dot(seg.p1) - g.d;
+        if s0 * s1 <= 0.0 && s0 != s1 {
+            let q = seg.p0 + (seg.p1 - seg.p0) * (s0 / (s0 - s1)) - g.center;
+            found = Some((q.dot(g.d1), q.dot(g.d2)));
+            return true;
+        }
+        false
+    });
+    found
+}
+
 /// The point a path length `s` along the (bent) ray.
 pub fn point_at(cam: DVec3, dir: DVec3, esc_u: f64, s: f64) -> DVec3 {
     let mut found = None;
@@ -436,6 +562,11 @@ pub struct Scene {
     /// Jet episodes, newest first: the current one and the remnants of
     /// earlier ones still flying away.
     pub jets: [JetEpisode; 3],
+    /// How far from the camera a program's window shows at its own size
+    /// (one pixel of it on one of the screen), and the screen's aspect: the
+    /// app keeps them up to date.
+    pub near: f64,
+    pub aspect: f64,
 }
 
 fn hash01(i: usize, salt: u64) -> f64 {
@@ -460,6 +591,8 @@ impl Scene {
             events: Vec::new(),
             quasar: false,
             quasar_mix: 0.0,
+            near: 8.0,
+            aspect: 1.6,
             jets: [JetEpisode::NONE; 3],
         }
     }
@@ -530,82 +663,294 @@ impl Scene {
         }
     }
 
-    pub fn clear_panels(&mut self) {
-        self.panels.clear();
-    }
-
-    /// Adds a panel; call `arrange` once all have been added.
-    pub fn add_panel(&mut self, kind: Kind, layer: u32, uv_scale: [f32; 2], half: DVec2, title: String) {
-        let slot = self.panels.iter().filter(|p| p.kind == kind).count();
+    fn push_panel(&mut self, spec: PanelSpec, pos: DVec3, appear: f32) {
         let i = self.panels.len();
-        // Start far away, so panels sweep in when they are arranged.
-        let a = hash01(i, 1) * std::f64::consts::TAU;
-        let start = DVec3::new(a.cos() * 60.0, 6.0 + 10.0 * hash01(i, 2), a.sin() * 60.0 + 30.0);
         self.panels.push(PanelObj {
-            kind,
-            layer,
-            uv_scale,
-            half,
-            title,
-            pos: start,
+            kind: spec.kind,
+            source: spec.source,
+            layer: spec.layer,
+            uv_scale: spec.uv_scale,
+            half: spec.half,
+            title: spec.title,
+            label: spec.label,
+            pos,
             vel: DVec3::ZERO,
-            motion: Motion::Homing { target: start, orbit_vel: None },
+            motion: Motion::Homing { target: pos, orbit_vel: None },
             highlight: 0.0,
             fade: 1.0,
             stretch: 1.0,
             shrink: 1.0,
-            appear: -0.07 * i as f32,
+            appear,
             gone: false,
+            leaving: false,
+            dead: false,
             phase: hash01(i, 3) * std::f64::consts::TAU,
-            slot,
         });
     }
 
-    /// Home position of every panel, laid out around the current view:
-    /// windows on an arc behind the hole, tabs in a belt of inclined orbits.
-    fn homes(&self) -> Vec<(DVec3, Option<DVec3>)> {
-        let n_win = self.panels.iter().filter(|p| p.kind == Kind::Window).count();
-        let n_tab = self.panels.iter().filter(|p| p.kind == Kind::Tab).count();
+    /// Adds a panel; call `arrange` once all have been added.
+    pub fn add_panel(&mut self, spec: PanelSpec) {
+        let i = self.panels.len();
+        // Start far away, so panels sweep in when they are arranged.
+        let a = hash01(i, 1) * std::f64::consts::TAU;
+        let start = DVec3::new(a.cos() * 60.0, 6.0 + 10.0 * hash01(i, 2), a.sin() * 60.0 + 30.0);
+        self.push_panel(spec, start, -0.07 * i as f32);
+    }
+
+    /// Adds a panel for a window or tab that has just opened: it grows in at
+    /// a free place among the others of its kind.
+    pub fn add_live_panel(&mut self, spec: PanelSpec) {
+        let (target, orbit_vel) = self.free_home(spec.kind);
+        self.push_panel(spec, target, 0.0);
+        if let Some(p) = self.panels.last_mut() {
+            p.motion = Motion::Homing { target, orbit_vel };
+        }
+    }
+
+    /// Adds the panel of a program's window that has just opened: it grows
+    /// in where it is put, and holds still there.
+    pub fn add_app_panel(&mut self, spec: PanelSpec, at: DVec3) {
+        self.push_panel(spec, at, 0.0);
+        if let Some(p) = self.panels.last_mut() {
+            p.motion = Motion::Parked { anchor: at };
+        }
+    }
+
+    /// Where a program's window of half size `half` goes: in front of the
+    /// camera, at the distance it shows at its own size, to the left (as far
+    /// as it stays on screen), so that the hole stays in view on the right. If that place is taken (by
+    /// one of `taken`), the next one in a cascade: down and right, and a
+    /// little nearer, so the newer window is in front.
+    pub fn app_spot(&self, half: DVec2, taken: &[DVec3]) -> DVec3 {
+        let b = self.cam.basis(self.aspect);
+        // At its own size, unless the view is too small for that: then
+        // farther, to take at most 80% of it either way (room is left to
+        // click beside it). Not too near the hole when the camera is.
+        let fit = (half.y / (0.8 * b.tan_half)).max(half.x / (0.8 * b.tan_half * self.aspect));
+        let d = self.near.max(fit).min(self.cam.dist - 3.5).max(2.0);
+        // Half the view's width there; the window is kept on screen.
+        let half_view = d * b.tan_half * self.aspect;
+        let x = -(half_view * 0.94 - half.x).clamp(0.0, half.x * 0.85);
+        let spot = |k: f64| b.pos + b.fwd * (d - 0.2 * k) + b.right * (x + 0.5 * k) - b.up * (0.35 * k);
+        (0..12)
+            .map(|k| spot(k as f64))
+            .find(|s| taken.iter().all(|t| t.distance(*s) > 0.3))
+            .unwrap_or_else(|| spot(0.0))
+    }
+
+    /// Whether panel `i` is in sight from `b`: on screen, in front of the
+    /// hole, and not a speck.
+    pub fn in_sight(&self, i: usize, b: &Basis) -> bool {
+        let Some(p) = self.panels.get(i) else { return false };
+        if p.gone || p.leaving || p.dead || matches!(p.motion, Motion::Falling { .. }) {
+            return false;
+        }
+        let Some(r) = on_screen(b, p.pos, p.half) else { return false };
+        r.x.abs() < 0.9 && r.y.abs() < 0.9 && r.hh > 0.08 && r.z < self.cam.dist
+    }
+
+    /// Puts program window `i` in front of the program windows it overlaps
+    /// on screen (seen from `b`). They trade distances, each moving along
+    /// its line of sight: none moves on screen, and switching back and
+    /// forth does not make them creep nearer.
+    pub fn raise(&mut self, i: usize, b: &Basis) {
+        let at = |p: &PanelObj| match p.motion {
+            Motion::Homing { target, .. } => target,
+            Motion::Parked { anchor } => anchor,
+            _ => p.pos,
+        };
+        let Some(p) = self.panels.get(i) else { return };
+        let Some(me) = on_screen(b, at(p), p.half) else { return };
+        let mut group = vec![(i, me.z)];
+        for (j, q) in self.panels.iter().enumerate() {
+            let settled = matches!(q.motion, Motion::Parked { .. } | Motion::Homing { .. });
+            if j == i || !q.is_app() || q.gone || q.leaving || q.dead || !settled {
+                continue;
+            }
+            let Some(o) = on_screen(b, at(q), q.half) else { continue };
+            if o.z < me.z && me.overlap(&o) > 0.1 * me.area() {
+                group.push((j, o.z));
+            }
+        }
+        if group.len() < 2 {
+            return;
+        }
+        let mut depths: Vec<f64> = group.iter().map(|g| g.1).collect();
+        depths.sort_by(f64::total_cmp);
+        let mut order: Vec<(usize, f64)> = group[1..].to_vec();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        order.insert(0, group[0]);
+        for ((j, z_old), z_new) in order.into_iter().zip(depths) {
+            let p = &mut self.panels[j];
+            let target = b.pos + (at(p) - b.pos) * (z_new / z_old);
+            p.vel = DVec3::ZERO;
+            p.motion = Motion::Homing { target, orbit_vel: None };
+        }
+    }
+
+    /// Brings panel `i` in front of the camera, where it can be read or used
+    /// (out of the hole again if it fell in), to stay there.
+    pub fn bring_forward(&mut self, i: usize) {
+        let Some(p) = self.panels.get(i) else { return };
+        if p.leaving || p.dead {
+            return;
+        }
+        let taken: Vec<DVec3> =
+            self.panels.iter().enumerate().filter(|&(j, q)| j != i && q.in_use()).map(|(_, q)| q.pos).collect();
+        let spot = self.app_spot(p.half, &taken);
+        let p = &mut self.panels[i];
+        p.gone = false;
+        p.stretch = 1.0;
+        p.shrink = 1.0;
+        if matches!(p.motion, Motion::Falling { .. }) || p.fade < 0.05 {
+            let a = p.phase;
+            p.pos = DVec3::new(a.cos() * 60.0, 8.0, a.sin() * 60.0 + 30.0);
+            p.fade = 1.0;
+            p.appear = 0.0;
+        }
+        p.vel = DVec3::ZERO;
+        p.motion = Motion::Homing { target: spot, orbit_vel: None };
+    }
+
+    /// The first texture layer of `kind` (out of `layers`) no panel uses.
+    pub fn free_layer(&self, kind: Kind, layers: u32) -> Option<u32> {
+        (0..layers).find(|&l| !self.panels.iter().any(|p| p.kind == kind && p.layer == l))
+    }
+
+    /// Lets the panels showing `source` fade away (at once if they are
+    /// already gone into the hole). False if there were none.
+    pub fn evaporate(&mut self, source: Source) -> bool {
+        let mut any = false;
+        for i in 0..self.panels.len() {
+            if self.panels[i].source == source {
+                any |= self.evaporate_at(i);
+            }
+        }
+        any
+    }
+
+    /// Lets panel `i` fade away.
+    pub fn evaporate_at(&mut self, i: usize) -> bool {
+        let Some(p) = self.panels.get_mut(i) else { return false };
+        if p.leaving || p.dead {
+            return false;
+        }
+        if p.gone {
+            p.dead = true;
+        } else {
+            p.leaving = true;
+        }
+        true
+    }
+
+    /// Removes dead panels. Returns, if any were removed, where each panel
+    /// went: its new index, or None for the removed ones.
+    pub fn reap(&mut self) -> Option<Vec<Option<usize>>> {
+        if !self.panels.iter().any(|p| p.dead) {
+            return None;
+        }
+        let mut next = 0;
+        let map = self
+            .panels
+            .iter()
+            .map(|p| {
+                if p.dead {
+                    None
+                } else {
+                    next += 1;
+                    Some(next - 1)
+                }
+            })
+            .collect();
+        self.panels.retain(|p| !p.dead);
+        Some(map)
+    }
+
+    /// The camera's view across the hole, flattened: (side, back).
+    fn view_axes(&self) -> (DVec3, DVec3) {
         let b = self.cam.basis(1.6);
         let back = DVec3::new(b.fwd.x, 0.0, b.fwd.z).normalize_or(DVec3::Z);
-        let side = back.cross(DVec3::Y).normalize();
+        (back.cross(DVec3::Y).normalize(), back)
+    }
 
+    /// Of the places a new panel of `kind` could have, the one farthest
+    /// from the panels of that kind already in view.
+    fn free_home(&self, kind: Kind) -> (DVec3, Option<DVec3>) {
+        let others: Vec<DVec3> = self
+            .panels
+            .iter()
+            .filter(|p| p.kind == kind && !p.is_app() && !p.gone && !p.leaving && !p.dead)
+            .map(|p| match p.motion {
+                Motion::Homing { target, .. } | Motion::Parked { anchor: target } => target,
+                _ => p.pos,
+            })
+            .collect();
+        let m = others.len() + 1;
+        let places: Vec<(DVec3, Option<DVec3>)> = match kind {
+            Kind::Window => {
+                let (side, back) = self.view_axes();
+                let m = m.max(6);
+                (0..m).map(|r| (window_home(r, m, side, back), None)).collect()
+            }
+            Kind::Tab => {
+                let m = m.max(8);
+                (0..m)
+                    .map(|i| {
+                        let (p, v) = tab_home(i, m);
+                        (p, Some(v))
+                    })
+                    .collect()
+            }
+        };
+        let clearance = |x: DVec3| others.iter().map(|o| o.distance(x)).fold(f64::INFINITY, f64::min);
+        places.into_iter().max_by(|a, b| clearance(a.0).total_cmp(&clearance(b.0))).expect("at least one place")
+    }
+
+    /// Home position of every panel, laid out around the current view:
+    /// windows on an arc behind the hole, tabs in a belt of inclined orbits,
+    /// programs' windows in front of the camera (those in use, parked or
+    /// held, keep where they are, as do panels on their way out).
+    fn homes(&self) -> Vec<(DVec3, Option<DVec3>)> {
+        let here = |p: &PanelObj| !p.leaving && !p.dead;
+        let n_win = self.panels.iter().filter(|p| p.kind == Kind::Window && here(p) && !p.is_app()).count();
+        let n_tab = self.panels.iter().filter(|p| p.kind == Kind::Tab && here(p)).count();
+        let (side, back) = self.view_axes();
+        let (mut wi, mut ti) = (0, 0);
+        let mut taken: Vec<DVec3> = self.panels.iter().filter(|p| p.in_use()).map(|p| p.pos).collect();
         self.panels
             .iter()
-            .map(|p| match p.kind {
-                Kind::Window => {
-                    let n = n_win.max(1) as f64;
-                    let k = p.slot as f64;
-                    // Fan out from the middle: 0, +1, -1, +2, -2 ...
-                    let order = if p.slot % 2 == 1 { (p.slot as f64 + 1.0) / 2.0 } else { -(p.slot as f64) / 2.0 };
-                    let spread = (n - 1.0).max(1.0);
-                    let theta = order / spread * 2.0 * 1.35_f64.min(0.35 * n);
-                    let radius = 17.0 + 1.5 * (k % 2.0);
-                    let height = 4.2 + 1.4 * ((k * 1.7).sin());
-                    let pos = side * (theta.sin() * radius) + back * (theta.cos() * radius) + DVec3::Y * height;
-                    (pos, None)
+            .map(|p| {
+                if !here(p) || p.in_use() {
+                    return (p.pos, None);
                 }
-                Kind::Tab => {
-                    let n = n_tab.max(1) as f64;
-                    let i = p.slot;
-                    let r = 9.5 + 6.5 * (i as f64 / n) + 0.8 * hash01(i, 7);
-                    let incl = (0.10 + 0.22 * hash01(i, 8)) * if i % 2 == 0 { 1.0 } else { -1.0 };
-                    let node = hash01(i, 9) * std::f64::consts::TAU;
-                    let ph = (i as f64 / n) * std::f64::consts::TAU * 2.618 + hash01(i, 10);
-                    let nodev = DVec3::new(node.cos(), 0.0, node.sin());
-                    let w = DVec3::new(-node.sin(), 0.0, node.cos()) * incl.cos() + DVec3::Y * incl.sin();
-                    let pos = (nodev * ph.cos() + w * ph.sin()) * r;
-                    let vel = (w * ph.cos() - nodev * ph.sin()) * circular_speed(r);
-                    (pos, Some(vel))
+                if p.is_app() {
+                    let spot = self.app_spot(p.half, &taken);
+                    taken.push(spot);
+                    return (spot, None);
+                }
+                match p.kind {
+                    Kind::Window => {
+                        wi += 1;
+                        (window_home(wi - 1, n_win, side, back), None)
+                    }
+                    Kind::Tab => {
+                        ti += 1;
+                        let (pos, vel) = tab_home(ti - 1, n_tab);
+                        (pos, Some(vel))
+                    }
                 }
             })
             .collect()
     }
 
-    /// Sends every panel (back) to its home, animated.
+    /// Sends every panel (back) to its home, animated; programs' windows in
+    /// use stay where they are.
     pub fn arrange(&mut self) {
         let homes = self.homes();
         for (p, (target, orbit_vel)) in self.panels.iter_mut().zip(homes) {
+            if p.leaving || p.dead || p.in_use() {
+                continue;
+            }
             p.gone = false;
             p.stretch = 1.0;
             p.shrink = 1.0;
@@ -624,6 +969,9 @@ impl Scene {
     pub fn settle(&mut self) {
         let homes = self.homes();
         for (p, (target, orbit_vel)) in self.panels.iter_mut().zip(homes) {
+            if p.leaving || p.dead || p.in_use() {
+                continue;
+            }
             p.pos = target;
             p.fade = 1.0;
             p.appear = 1.0;
@@ -685,15 +1033,25 @@ impl Scene {
         let time = self.time;
 
         for p in &mut self.panels {
-            if p.gone {
+            if p.gone || p.dead {
                 continue;
             }
             if !matches!(p.motion, Motion::Falling { .. }) {
-                p.fade = (p.fade + dt_real as f32 * 1.4).min(1.0);
+                if p.leaving {
+                    p.fade = (p.fade - dt_real as f32 / LEAVE_SECONDS).max(0.0);
+                    if p.fade <= 0.0 {
+                        p.dead = true;
+                    }
+                } else {
+                    p.fade = (p.fade + dt_real as f32 * 1.4).min(1.0);
+                }
                 p.appear = (p.appear + dt_real as f32 / 0.6).min(1.0);
                 p.stretch = 1.0;
-                // Squeezed as it nears the hole (only when let go).
-                let target = if matches!(p.motion, Motion::Free) {
+                // Squeezed as it nears the hole (only when let go); a panel
+                // on its way out shrinks a little as it fades.
+                let target = if p.leaving {
+                    0.6
+                } else if matches!(p.motion, Motion::Free) {
                     let r = p.pos.length();
                     let x = ((r - 1.6) / (4.5 - 1.6)).clamp(0.0, 1.0);
                     0.35 + 0.65 * x * x * (3.0 - 2.0 * x)
@@ -704,7 +1062,12 @@ impl Scene {
             }
             match p.motion {
                 Motion::Parked { anchor } => {
-                    let bob = DVec3::new(0.0, (time * 0.045 + p.phase).sin() * 0.15, 0.0);
+                    // Programs in use hold still, for the pointer's sake.
+                    let bob = if matches!(p.source, Source::App(_)) {
+                        DVec3::ZERO
+                    } else {
+                        DVec3::new(0.0, (time * 0.045 + p.phase).sin() * 0.15, 0.0)
+                    };
                     let k = 1.0 - (-dt_real * 3.0).exp();
                     p.pos += (anchor + bob - p.pos) * k;
                     p.vel = DVec3::ZERO;
@@ -766,6 +1129,9 @@ impl Scene {
                         p.fade = ((1.0 - e) as f32).powf(1.2);
                         if t >= 1.0 {
                             p.gone = true;
+                            // Its window or tab was closed (in its app): nothing to
+                            // bring back with R.
+                            p.dead = p.leaving;
                             self.events.push(format!("“{}” crossed the event horizon", short(&p.title, 48)));
                         }
                         p.motion = Motion::Falling { t, r0 };
@@ -781,7 +1147,7 @@ impl Scene {
     pub fn escape_u(&self, b: &Basis) -> f64 {
         let mut far = self.disk_out();
         for p in &self.panels {
-            if !p.gone && p.fade > 0.001 {
+            if !p.gone && !p.dead && p.fade > 0.001 {
                 let g = geom(p, b);
                 far = far.max(p.pos.length() + g.sa.length() + g.sb.length());
             }
@@ -795,7 +1161,7 @@ impl Scene {
         let mut map = Vec::new();
         let mut geoms = Vec::new();
         for (i, p) in self.panels.iter().enumerate() {
-            if p.gone || p.fade <= 0.001 || gpu.len() >= MAX_PANELS {
+            if p.gone || p.dead || p.fade <= 0.001 || gpu.len() >= MAX_PANELS {
                 continue;
             }
             let g = geom(p, b);
@@ -816,7 +1182,7 @@ impl Scene {
                     p.layer as f32,
                     if p.kind == Kind::Window { 0.0 } else { 1.0 },
                 ],
-                style: [g.rc as f32, p.fade, p.redshift() as f32, 0.0],
+                style: [g.rc as f32, p.fade, p.redshift() as f32, if p.is_app() { 1.0 } else { 0.0 }],
                 ax: f(g.sa, 0.0),
                 ay: f(g.sb, 0.0),
             });
@@ -837,16 +1203,32 @@ pub fn short(s: &str, n: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn demo_scene() -> Scene {
+    pub(crate) fn test_spec(kind: Kind, i: u32) -> PanelSpec {
+        let (uv_scale, half, name) = match kind {
+            Kind::Window => ([1.0, 0.75], DVec2::new(3.2, 2.4), "window"),
+            Kind::Tab => ([1.0, 1.0], DVec2::new(1.6, 0.5), "tab"),
+        };
+        PanelSpec {
+            kind,
+            source: Source::Static,
+            layer: i,
+            uv_scale,
+            half,
+            title: format!("{name} {i}"),
+            label: String::new(),
+        }
+    }
+
+    pub(super) fn demo_scene() -> Scene {
         let mut s = Scene::new();
         for i in 0..3 {
-            s.add_panel(Kind::Window, i, [1.0, 0.75], DVec2::new(3.2, 2.4), format!("window {i}"));
+            s.add_panel(test_spec(Kind::Window, i));
         }
         for i in 0..8 {
-            s.add_panel(Kind::Tab, i, [1.0, 1.0], DVec2::new(1.6, 0.5), format!("tab {i}"));
+            s.add_panel(test_spec(Kind::Tab, i));
         }
         s.settle();
         s
@@ -970,10 +1352,10 @@ mod physics_tests {
     fn panels_left_alone_stay_out_of_the_hole() {
         let mut s = Scene::new();
         for i in 0..3 {
-            s.add_panel(Kind::Window, i, [1.0, 0.75], DVec2::new(3.2, 2.4), format!("window {i}"));
+            s.add_panel(tests::test_spec(Kind::Window, i));
         }
         for i in 0..12 {
-            s.add_panel(Kind::Tab, i, [1.0, 1.0], DVec2::new(1.6, 0.5), format!("tab {i}"));
+            s.add_panel(tests::test_spec(Kind::Tab, i));
         }
         s.arrange();
         let mut min_r = vec![f64::MAX; s.panels.len()];
@@ -991,6 +1373,66 @@ mod physics_tests {
         for (i, p) in s.panels.iter().enumerate() {
             println!("{:10} min r {:6.2} now r {:6.2}", p.title, min_r[i], p.pos.length());
         }
+    }
+
+    fn run_until_gone(s: &mut Scene) {
+        for _ in 0..60 * 60 {
+            s.update(1.0 / 60.0);
+            if s.panels.iter().all(|p| p.gone) {
+                return;
+            }
+        }
+        panic!("panels did not fall in");
+    }
+
+    #[test]
+    fn a_closed_window_fades_away_and_frees_its_layer() {
+        let mut s = tests::demo_scene();
+        let n = s.panels.len();
+        s.panels[1].source = Source::Window(42);
+        assert!(s.evaporate(Source::Window(42)));
+        assert!(!s.evaporate(Source::Window(42)), "already on its way");
+        for _ in 0..120 {
+            s.update(1.0 / 60.0);
+        }
+        let map = s.reap().expect("one panel removed");
+        assert_eq!(map[0], Some(0));
+        assert_eq!(map[1], None);
+        assert_eq!(map[2], Some(1));
+        assert_eq!(s.panels.len(), n - 1);
+        assert!(s.reap().is_none());
+        assert_eq!(s.free_layer(Kind::Window, 12), Some(1));
+    }
+
+    #[test]
+    fn a_new_panel_grows_in_away_from_the_others() {
+        let mut s = tests::demo_scene();
+        let mut spec = tests::test_spec(Kind::Window, 3);
+        spec.source = Source::Window(9);
+        s.add_live_panel(spec);
+        let p = s.panels.last().unwrap();
+        assert_eq!(p.appear, 0.0);
+        let Motion::Homing { target, .. } = p.motion else { panic!("should be homing") };
+        for q in &s.panels[..s.panels.len() - 1] {
+            if q.kind == Kind::Window {
+                assert!(q.pos.distance(target) > 3.0, "too close to another window");
+            }
+        }
+    }
+
+    #[test]
+    fn what_falls_in_is_only_hidden_and_comes_back_with_r() {
+        let mut s = tests::demo_scene();
+        for (i, p) in s.panels.iter_mut().enumerate() {
+            p.source = Source::Window(i as u64);
+        }
+        let n = s.panels.len();
+        s.drop_all();
+        run_until_gone(&mut s);
+        assert!(s.reap().is_none(), "nothing is removed");
+        assert_eq!(s.panels.len(), n);
+        s.arrange();
+        assert!(s.panels.iter().all(|p| !p.gone));
     }
 }
 

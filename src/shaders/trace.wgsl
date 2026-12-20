@@ -19,6 +19,27 @@
 @group(0) @binding(5) var samp_clamp: sampler;
 @group(0) @binding(6) var win_tex: texture_2d_array<f32>;
 @group(0) @binding(7) var card_tex: texture_2d_array<f32>;
+@group(0) @binding(8) var orbit_tex: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> orbit_meta: array<vec4<f32>>;
+
+// Which panels each plane through the camera and the hole cuts, binned by
+// the plane's angle round that axis (see plane_bins in render.rs): a ray
+// reads its orbital plane's bin instead of testing every panel; and the
+// table tracer, where in its plane it can meet each (see arcs.wgsl).
+@group(0) @binding(10) var<storage, read> plane_bins: PlaneBins;
+@group(0) @binding(11) var<storage, read> plane_arcs: array<vec4<f32>>;
+
+// The ray's plane bin, and 1 if the ray heads the other way round from the
+// bin's direction (its angles are then the bin's mirrored).
+fn plane_bin(e2: vec3<f32>) -> vec2<u32> {
+    let chi = atan2(dot(e2, plane_bins.a2.xyz), dot(e2, plane_bins.a1.xyz)) / PI;
+    let bin = min(u32((chi - floor(chi)) * f32(PLANE_BINS)), PLANE_BINS - 1u);
+    return vec2<u32>(bin, select(0u, 1u, chi < 0.0 || chi >= 1.0));
+}
+
+fn candidates(e2: vec3<f32>) -> u32 {
+    return plane_bins.bins[plane_bin(e2).x];
+}
 
 struct TraceOut {
     @location(0) emis: vec4<f32>,
@@ -34,32 +55,15 @@ override JETS: bool = true;
 // Whether this tracer draws the quasar's disk. The quiet black hole gets a
 // tracer without it.
 override QDISK: bool = true;
+// Whether rays are looked up in the orbit table (trace_lut) rather than
+// integrated step by step (trace_march, which the jets need).
+override LUT: bool = false;
 
 // Step in orbital angle: grows with distance (light bends little far out),
 // bounded so that one step never covers more than steps.w * r of path.
 fn step_size(u: f32, du: f32) -> f32 {
     let hm = clamp(G.steps.y / u, G.steps.x, G.steps.z);
     return min(hm, G.steps.w * u * inverseSqrt(u * u + du * du));
-}
-
-fn tail_term(t: f32, sk: f32, k: f32) -> f32 {
-    let v = sk * sin(t);
-    return sk * cos(t) * inverseSqrt(max(k - v * v + v * v * v, 1e-20));
-}
-
-// Orbital angle an outgoing ray at (u, du) still sweeps on its way to
-// infinity: the integral of dv / sqrt(K - v^2 + v^3) over [0, u], where
-// K = du^2 + u^2 - u^3. Substituting v = sqrt(du^2 + u^2) sin(t) takes out
-// the straight-line part and leaves a smooth integrand for 4-point
-// Gauss-Legendre, so the escape radius can be small without bending error.
-fn tail_angle(u: f32, du: f32) -> f32 {
-    let kp = du * du + u * u;
-    let sk = sqrt(kp);
-    let k = kp - u * u * u;
-    let h = 0.5 * atan2(u, -du);
-    let a = 0.34785485 * (tail_term(h * 0.13886369, sk, k) + tail_term(h * 1.86113631, sk, k));
-    let b = 0.65214515 * (tail_term(h * 0.66001896, sk, k) + tail_term(h * 1.33998104, sk, k));
-    return (a + b) * h;
 }
 
 struct Active {
@@ -448,7 +452,7 @@ fn ray_dir(px: vec2<f32>) -> vec3<f32> {
         + G.cam_up.xyz * (ndc.y * tan_half));
 }
 
-fn trace_ray(dir: vec3<f32>) -> TraceOut {
+fn trace_march(dir: vec3<f32>) -> TraceOut {
     let cam = G.cam_pos.xyz;
     let r0 = length(cam);
     let e1 = cam / r0;
@@ -470,14 +474,7 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
 
     // Only panels cut by this ray's orbital plane can ever be hit.
     let lnorm = cross(e1, e2);
-    let count = u32(G.gbuf.w);
-    var cands = 0u;
-    for (var i = 0u; i < count; i++) {
-        let support = abs(dot(panels[i].ax.xyz, lnorm)) + abs(dot(panels[i].ay.xyz, lnorm)) + 1e-3;
-        if (abs(dot(panels[i].center.xyz, lnorm)) <= support) {
-            cands |= (1u << i);
-        }
-    }
+    let cands = candidates(e2);
     var act = active_set(cands, 0.0, e1, e2);
 
     // Can this ray come near the jets at all? They lie inside the cone
@@ -692,7 +689,7 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
         // Past everything and receding: finish the orbit analytically. Rays
         // that may still meet the jets, which reach far beyond, march on
         // until they are past them.
-        if (u < esc_u && du < 0.0 && !(JETS && u * r_jets > 0.97 && u * (JET_LEN * 1.05) > 1.0)) {
+        if (u < esc_u && du < -ESC_SLOPE * u && !(JETS && u * r_jets > 0.97 && u * (JET_LEN * 1.05) > 1.0)) {
             let phi_inf = phi + tail_angle(u, du);
             let dir_inf = cos(phi_inf) * e1 + sin(phi_inf) * e2;
             res.attr = vec4<f32>(dir_inf, 1.0);
@@ -706,6 +703,347 @@ fn trace_ray(dir: vec3<f32>) -> TraceOut {
     }
     res.emis = vec4<f32>(col, trans);
     return res;
+}
+
+// ---------------------------------------------------------------- orbit table
+
+// Bracketing a panel crossing needs far coarser steps than following the
+// orbit did: the crossing itself is then found on the orbit exactly.
+const PANEL_STEP_GROW: f32 = 4.0;
+
+// The ray's orbit, between two rows of the table: weight w of the second,
+// the rows' end angles, and the ray's own end, fate (0 horizon, 1 leaves,
+// 2 still winding) and direction at infinity (orbital angle).
+
+struct Orbit {
+    j0: i32,
+    j1: i32,
+    w: f32,
+    stop0: f32,
+    stop1: f32,
+    stop: f32,
+    fate: f32,
+    phi_inf: f32,
+    // 1 / its closest approach to the hole.
+    u_max: f32,
+};
+
+// The ray's rows, from the sine and cosine of its angle psi to the direction
+// of the hole.
+fn orbit_for(sin_psi: f32, cos_psi: f32) -> Orbit {
+    let last = f32(ORBIT_ROWS - 1u);
+    let c = G.orbit.z;
+    let s = G.orbit.w;
+    let x = atan2(sin_psi * c - cos_psi * s, cos_psi * c + sin_psi * s);
+    let row = clamp((orbit_map(x) - G.orbit.x) * G.orbit.y, 0.0, last);
+    let j0 = min(floor(row), last - 1.0);
+    var o: Orbit;
+    o.j0 = i32(j0);
+    o.j1 = o.j0 + 1;
+    o.w = row - j0;
+    let m0 = orbit_meta[o.j0];
+    let m1 = orbit_meta[o.j1];
+    if (m0.y != m1.y) {
+        // Rows on either side of the critical angle (a tiny fraction of a
+        // pixel apart): the nearer one alone.
+        var m = m0;
+        if (o.w > 0.5) {
+            m = m1;
+            o.j0 = o.j1;
+        } else {
+            o.j1 = o.j0;
+        }
+        o.w = 0.0;
+        o.stop0 = m.x;
+        o.stop1 = m.x;
+        o.stop = m.x;
+        o.fate = m.y;
+        o.phi_inf = m.z;
+        o.u_max = m.w;
+        return o;
+    }
+    o.stop0 = m0.x;
+    o.stop1 = m1.x;
+    o.stop = mix(m0.x, m1.x, o.w);
+    o.fate = m0.y;
+    o.phi_inf = mix(m0.z, m1.z, o.w);
+    o.u_max = max(m0.w, m1.w);
+    return o;
+}
+
+// u, u' and path length on row j at angle phi (0 <= phi <= stop), by cubic
+// Hermite interpolation between the row's samples.
+fn orbit_row_at(j: i32, phi: f32, stop: f32) -> vec3<f32> {
+    if (stop <= 0.0) {
+        return textureLoad(orbit_tex, vec2<i32>(0, j), 0).xyz;
+    }
+    let n = f32(ORBIT_COLS - 1u);
+    let t = clamp(phi / stop, 0.0, 1.0) * n;
+    let k = min(floor(t), n - 1.0);
+    let f = t - k;
+    let a = textureLoad(orbit_tex, vec2<i32>(i32(k), j), 0);
+    let b = textureLoad(orbit_tex, vec2<i32>(i32(k) + 1, j), 0);
+    let h = stop / n;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let u = (2.0 * f3 - 3.0 * f2 + 1.0) * a.x + (f3 - 2.0 * f2 + f) * h * a.y
+        + (3.0 * f2 - 2.0 * f3) * b.x + (f3 - f2) * h * b.y;
+    let du = (6.0 * f2 - 6.0 * f) / h * (a.x - b.x) + (3.0 * f2 - 4.0 * f + 1.0) * a.y + (3.0 * f2 - 2.0 * f) * b.y;
+    return vec3<f32>(max(u, 1e-6), du, mix(a.z, b.z, f));
+}
+
+// The ray's u, u' and path length at angle phi (0 <= phi <= its end), from
+// its two rows. Near the critical angle a row's orbit is its neighbour's
+// with a little more or less time spent winding round the hole: so the rows
+// are read at the same angle from the start while the orbit comes in, and
+// at the same angle from their ends while it leaves.
+fn orbit_at(o: Orbit, phi: f32) -> vec3<f32> {
+    let t = smoothstep(0.35, 0.65, phi / max(o.stop, 1e-6));
+    let a = orbit_row_at(o.j0, phi + t * (o.stop0 - o.stop), o.stop0);
+    if (o.w == 0.0) {
+        return a;
+    }
+    let b = orbit_row_at(o.j1, phi + t * (o.stop1 - o.stop), o.stop1);
+    return mix(a, b, o.w);
+}
+
+// The same from the nearer row alone: half the reads, a hair rougher, for
+// bracketing panel crossings (whose arcs have room to spare for it).
+fn orbit_near(o: Orbit, phi: f32) -> vec3<f32> {
+    let t = smoothstep(0.35, 0.65, phi / max(o.stop, 1e-6));
+    if (o.w < 0.5) {
+        return orbit_row_at(o.j0, phi + t * (o.stop0 - o.stop), o.stop0);
+    }
+    return orbit_row_at(o.j1, phi + t * (o.stop1 - o.stop), o.stop1);
+}
+
+// The ray traced through the orbit table: where it crosses the disk, which
+// panel it meets first and where it ends are found directly, without
+// following it round step by step. Matches trace_march (without the jets).
+fn trace_lut(dir: vec3<f32>) -> TraceOut {
+    let cam = G.cam_pos.xyz;
+    let r0 = length(cam);
+    let e1 = cam / r0;
+    let cos_psi = dot(dir, e1);
+    let perp = dir - cos_psi * e1;
+    var sin_psi = length(perp);
+    var e2: vec3<f32>;
+    if (sin_psi < 1e-6) {
+        let helper = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(e1.x) > 0.9);
+        e2 = normalize(cross(e1, helper));
+        sin_psi = 1e-6;
+    } else {
+        e2 = perp / sin_psi;
+    }
+    let ob = orbit_for(sin_psi, -cos_psi);
+
+    // Panels: only those cut by this ray's orbital plane can be met, and
+    // only where the orbit passes them (their arcs, every turn). Each is
+    // followed through its arcs in steps, as the march would, but only
+    // there. Found: the nearest opaque panel (the ray ends there) and the
+    // nearest see-through (fading) one in front of it.
+    let lnorm = cross(e1, e2);
+    let pb = plane_bin(e2);
+    let cands = plane_bins.bins[pb.x];
+    var end_phi = ob.stop;
+    var hit = vec4<f32>(0.0);
+    var st_phi = 1e9;
+    var st = vec4<f32>(0.0);
+    var st_foot = 0.0;
+    var m = cands;
+    loop {
+        if (m == 0u) {
+            break;
+        }
+        let i = firstTrailingBit(m);
+        m &= m - 1u;
+        let see = panels[i].style.y < 0.99;
+        var cut = plane_arcs[pb.x * ARC_PANELS + i];
+        if (cut.y < -1.5) {
+            cut = panel_cut(panels[i], lnorm, e1, e2);
+        } else if (pb.y != 0u && cut.y < PI) {
+            cut.x = -cut.x - cut.y;
+        }
+        // Missed in this plane, or all of it nearer the hole than the ray
+        // ever comes.
+        if (cut.y < 0.0 || cut.z * ob.u_max < 0.99) {
+            continue;
+        }
+        var lo = 0.0;
+        var width = 1e9;
+        if (cut.y < PI) {
+            width = cut.y;
+            lo = cut.x - TAU * floor(cut.x / TAU);
+            if (lo + width > TAU) {
+                lo -= TAU; // the arc around phi = 0 comes first
+            }
+        }
+        let pn = panels[i].normal;
+        var found = false;
+        // (Every loop here is bounded, whatever the table holds.)
+        for (var turn = 0; turn < 8; turn++) {
+            let limit = select(end_phi, min(end_phi, st_phi), see);
+            let a = max(lo, 0.0);
+            let b = min(lo + width, limit);
+            if (a >= limit) {
+                break;
+            }
+            if (b > a) {
+                var phi = a;
+                var o = orbit_near(ob, phi);
+                var pos = (cos(phi) * e1 + sin(phi) * e2) / o.x;
+                var s0 = dot(pn.xyz, pos) - pn.w;
+                for (var it = 0; it < 512; it++) {
+                    if (phi >= b) {
+                        break;
+                    }
+                    let phin = min(phi + PANEL_STEP_GROW * step_size(o.x, o.y), b);
+                    let on = orbit_near(ob, phin);
+                    let posn = (cos(phin) * e1 + sin(phin) * e2) / on.x;
+                    let s1 = dot(pn.xyz, posn) - pn.w;
+                    if (s0 * s1 <= 0.0 && s0 != s1) {
+                        // The step's chord brackets the crossing. A straight
+                        // ray would meet the panel exactly where the chord
+                        // does; a bent one, at the orbit's point in the
+                        // direction of that chord point. A new chord from
+                        // there to the side still across, and again: the
+                        // crossing on the orbit itself, not on the chord,
+                        // which sags off it by up to a pixel.
+                        var p0 = pos;
+                        var f0 = s0;
+                        var p1 = posn;
+                        var f1 = s1;
+                        var ph = phi;
+                        var oh = o;
+                        var radial = cos(phi) * e1 + sin(phi) * e2;
+                        var at = pos;
+                        for (var k = 0; k < 2; k++) {
+                            let q = mix(p0, p1, f0 / (f0 - f1));
+                            var d = atan2(dot(q, e2), dot(q, e1)) - phi;
+                            d -= TAU * round(d / TAU);
+                            ph = clamp(phi + d, phi, phin);
+                            oh = orbit_at(ob, ph);
+                            radial = cos(ph) * e1 + sin(ph) * e2;
+                            at = radial / oh.x;
+                            let fh = dot(pn.xyz, at) - pn.w;
+                            if ((fh < 0.0) == (f0 < 0.0)) {
+                                p0 = at;
+                                f0 = fh;
+                            } else {
+                                p1 = at;
+                                f1 = fh;
+                            }
+                            if (f0 == f1) {
+                                break;
+                            }
+                        }
+                        let q = at - panels[i].center.xyz;
+                        let pa = dot(q, panels[i].d1.xyz);
+                        let pb = dot(q, panels[i].d2.xyz);
+                        if (inside_panel(pa, pb, panels[i])) {
+                            let rh = 1.0 / oh.x;
+                            let tang = (-sin(ph) * e1 + cos(ph) * e2) * oh.x - radial * oh.y;
+                            let n_ph = -normalize(tang);
+                            let beta = panels[i].vel.xyz;
+                            let gamma = inverseSqrt(max(1.0 - dot(beta, beta), 1e-3));
+                            let g_dop = 1.0 / (gamma * (1.0 - dot(beta, n_ph)));
+                            let g_grav = sqrt(max(1.0 - 1.0 / rh, 0.0)) * G.extra.x;
+                            let g = clamp(g_dop * g_grav * panels[i].style.z, 0.0, 4.0) + 1e-4;
+                            let back = s0 < 0.0;
+                            let aa = select(pa, -pa, back); // seen from behind: mirrored
+                            let uv = vec2<f32>((aa * 0.5 + 0.5) * panels[i].tex.x, (0.5 - pb * 0.5) * panels[i].tex.y);
+                            if (see) {
+                                st_phi = ph;
+                                st = vec4<f32>(uv, select(g, -g, back), 1.0 + f32(i));
+                                st_foot = oh.z * G.extra.y / G.gbuf.z;
+                            } else {
+                                end_phi = ph;
+                                hit = vec4<f32>(uv, select(g, -g, back), 2.0 + f32(i));
+                            }
+                            found = true;
+                            break;
+                        }
+                    }
+                    phi = phin;
+                    o = on;
+                    pos = posn;
+                    s0 = s1;
+                }
+            }
+            if (found || width > 1e8) {
+                break;
+            }
+            lo += TAU;
+        }
+    }
+
+    // The disk: the orbit crosses its plane every half turn, from the first
+    // angle where cos(phi) e1.y + sin(phi) e2.y = 0. Front to back up to
+    // the end, with the see-through panel in its place.
+    let has_st = st_phi < end_phi;
+    var st_left = has_st;
+    var st_weight = 0.0;
+    let st_fade = select(0.0, panels[u32(max(st.w - 1.0, 0.0))].style.y, has_st);
+    var col = vec3<f32>(0.0);
+    var trans = 1.0;
+    let r_in = G.disk.x;
+    let r_out = G.qdisk.y;
+    if (abs(e1.y) + abs(e2.y) > 1e-7) {
+        var phc = atan2(-e1.y, e2.y);
+        phc -= PI * floor(phc / PI);
+        if (phc < 1e-6) {
+            phc += PI;
+        }
+        var order = 0.0;
+        for (var it = 0; it < 8; it++) {
+            if (phc >= end_phi || trans < 0.004) {
+                break;
+            }
+            if (st_left && st_phi < phc) {
+                st_weight = trans * st_fade;
+                trans *= 1.0 - st_fade;
+                st_left = false;
+            }
+            let o = orbit_at(ob, phc);
+            let rc = 1.0 / o.x;
+            if (rc > r_in * 0.985 && rc < r_out) {
+                let cc = cos(phc);
+                let sc = sin(phc);
+                let radial = cc * e1 + sc * e2;
+                let tang = (-sc * e1 + cc * e2) * o.x - radial * o.y;
+                let dem = disk_emission(radial * rc, rc, -normalize(tang), o.z, order);
+                col += trans * dem.rgb;
+                trans *= 1.0 - dem.a;
+            }
+            order += 1.0;
+            phc += PI;
+        }
+    }
+    if (st_left && trans >= 0.004) {
+        st_weight = trans * st_fade;
+        trans *= 1.0 - st_fade;
+    }
+    if (has_st && st_weight > 0.0) {
+        let pi = u32(st.w - 1.0);
+        col += st_weight * see_through_color(pi, st.xy, abs(st.z), st.z < 0.0, st_foot);
+    }
+
+    var res: TraceOut;
+    res.attr = vec4<f32>(0.0);
+    if (hit.w > 0.0) {
+        res.attr = hit;
+    } else if (ob.fate == 1.0 && trans >= 0.004) {
+        res.attr = vec4<f32>(cos(ob.phi_inf) * e1 + sin(ob.phi_inf) * e2, 1.0);
+    }
+    res.emis = vec4<f32>(col, trans);
+    return res;
+}
+
+fn trace_ray(dir: vec3<f32>) -> TraceOut {
+    if (LUT && !JETS) {
+        return trace_lut(dir);
+    }
+    return trace_march(dir);
 }
 
 // Rays close to the critical impact parameter (b = 1.5 sqrt(3) = 2.598)
@@ -735,16 +1073,80 @@ fn fs_trace(@builtin(position) frag: vec4<f32>) -> TraceOut {
     return res;
 }
 
+// The photon ring's extra ray k (of four) through the pixel at pos: a fifth
+// of its emission.
+fn ring_ray(pos: vec2<f32>, k: u32) -> vec4<f32> {
+    let o = vec2<f32>(select(0.125, -0.125, k >= 2u), select(0.375, -0.375, k >= 2u));
+    let off = select(o, vec2<f32>(o.y, -o.x), (k & 1u) == 1u);
+    return trace_ray(ray_dir(pos + off)).emis * 0.2;
+}
+
 @fragment
 fn fs_trace_ring(in: VsOut) -> TraceOut {
     if (!in_ring(ray_dir(in.pos.xy))) {
         discard;
     }
-    let k = in.inst;
-    let o = vec2<f32>(select(0.125, -0.125, k >= 2u), select(0.375, -0.375, k >= 2u));
-    let off = select(o, vec2<f32>(o.y, -o.x), (k & 1u) == 1u);
     var res: TraceOut;
-    res.emis = trace_ray(ray_dir(in.pos.xy + off)).emis * 0.2;
+    res.emis = ring_ray(in.pos.xy, in.inst);
     res.attr = vec4<f32>(0.0);
     return res;
+}
+
+// ------------------------------------------------------------ full resolution
+//
+// When the rays run at full resolution the tracer shades what each one
+// ended on itself (shade.wgsl) instead of handing a g-buffer to the
+// composite pass: on this kind of GPU any pass over every pixel costs a
+// millisecond or more, whatever it does. How fast what the rays hit changes
+// across the screen (for filtering stars and pictures), which the composite
+// pass takes from neighbouring texels, comes from the neighbouring pixels of
+// the same 2x2 quad.
+//
+// The photon ring's four extra rays per pixel are traced first, into the
+// g-buffer's emission texture (fs_ring_emis), and added here.
+@group(0) @binding(12) var nebula: texture_cube<f32>;
+@group(0) @binding(13) var samp_aniso: sampler;
+@group(1) @binding(0) var ring_emis: texture_2d<f32>;
+
+@fragment
+fn fs_ring_emis(in: VsOut) -> @location(0) vec4<f32> {
+    if (!in_ring(ray_dir(in.pos.xy))) {
+        discard;
+    }
+    return ring_ray(in.pos.xy, in.inst);
+}
+
+@fragment
+fn fs_trace_shade(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let dir = ray_dir(frag.xy);
+    let res = trace_ray(dir);
+    let a = res.attr;
+    var dx = dpdxFine(a);
+    var dy = dpdyFine(a);
+    var e = res.emis;
+    if (G.ring.x > 0.5 && in_ring(dir)) {
+        e = e * 0.2 + textureLoad(ring_emis, vec2<i32>(frag.xy), 0);
+    }
+    if (dx.w != 0.0 || dy.w != 0.0) {
+        // A neighbour's ray ended on something else: the sky takes the
+        // unlensed pixel footprint, a panel full detail (as the composite
+        // pass does at edges).
+        if (a.w < 1.5) {
+            dx = vec4<f32>(G.cam_right.xyz * G.extra.y, 0.0);
+            dy = vec4<f32>(G.cam_up.xyz * G.extra.y, 0.0);
+        } else {
+            dx = vec4<f32>(0.0);
+            dy = vec4<f32>(0.0);
+        }
+    }
+    var color = e.rgb;
+    var program = 0.0;
+    if (e.a > 0.002) {
+        color += e.a * shade(a, dx, dy);
+        if (a.w > 1.5 && a.z > 0.0) {
+            program = e.a * panels[u32(a.w - 1.5)].style.w;
+        }
+    }
+    color = min(max(color, vec3<f32>(0.0)), vec3<f32>(6.0e4));
+    return vec4<f32>(color, 1.0 - clamp(program, 0.0, 1.0));
 }

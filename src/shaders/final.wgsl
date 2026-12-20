@@ -1,5 +1,7 @@
 // Pass 4: the camera. Bloom, exposure, vignette, a film grade, tone mapping
 // (ACES fit), film grain and dither, letterbox bars, then the HUD on top.
+// Programs' windows (where the HDR image's alpha is below 1) are shown as
+// they were drawn instead: they are being used.
 
 @group(0) @binding(0) var<uniform> G: Globals;
 @group(0) @binding(1) var hdr_tex: texture_2d<f32>;
@@ -44,7 +46,8 @@ fn fs_final(in: VsOut) -> @location(0) vec4<f32> {
     // Letterbox bars (cinema mode) stay black.
     if (abs(in.pos.y - 0.5 * G.res.y) < 0.5 * G.res.y - G.cine.x) {
         let bloom = textureSampleLevel(bloom_tex, samp, in.uv, 0.0).rgb;
-        var c = textureLoad(hdr_tex, px, 0).rgb + bloom * G.look.y;
+        let raw = textureLoad(hdr_tex, px, 0);
+        var c = raw.rgb + bloom * G.look.y;
         c *= G.look.x;
         let p = in.uv - 0.5;
         c *= max(1.0 - G.post.y * dot(p, p) * 1.6, 0.0);
@@ -61,6 +64,11 @@ fn fs_final(in: VsOut) -> @location(0) vec4<f32> {
         let y = dot(o, LUMA);
         o += vec3<f32>((n.z - 0.5) * G.post.x * (0.4 + 2.4 * y * (1.0 - y)));
         o += vec3<f32>((n.x + n.y - 1.0) / 255.0);
+
+        let program = 1.0 - raw.a;
+        if (program > 0.0) {
+            o = mix(o, to_srgb(clamp(raw.rgb, vec3<f32>(0.0), vec3<f32>(1.0))), program);
+        }
     }
 
     if (G.misc.x > 0.5) {
