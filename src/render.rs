@@ -37,12 +37,129 @@ pub struct Globals {
     /// Cinema mode: height of each letterbox bar (full-resolution pixels);
     /// unused.
     pub cine: [f32; 4],
+    /// The orbit table: orbit_map of its first row, rows per unit of map,
+    /// cosine and sine of the critical angle (set by the renderer).
+    pub orbit: [f32; 4],
 }
 
-/// The tracer variants (see Renderer::p_trace).
+/// The orbit table (see orbit.wgsl; must match common.wgsl).
+const ORBIT_ROWS: u32 = 8192;
+const ORBIT_COLS: u32 = 256;
+const ORBIT_LOG_W: f64 = 0.004;
+const ORBIT_LOG_E: f64 = 2e-5;
+
+fn orbit_map(x: f64) -> f64 {
+    x + ORBIT_LOG_W * x.signum() * (1.0 + x.abs() / ORBIT_LOG_E).ln()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Default)]
+struct OrbitParams {
+    r0: f32,
+    esc_u: f32,
+    g_lo: f32,
+    g_step: f32,
+    cos_c: f32,
+    sin_c: f32,
+    x_lo: f32,
+    x_hi: f32,
+}
+
+/// What the orbit table was last made for: camera distance, the u below
+/// which rays have left the scene, the widest ray angle it holds, and how
+/// the tracer finds a ray's row.
+#[derive(Clone, Copy)]
+struct OrbitBuilt {
+    r0: f32,
+    esc_u: f32,
+    psi_max: f32,
+    orbit: [f32; 4],
+}
+
+/// Planes through the camera and the hole, binned by their angle round that
+/// axis (must match PLANE_BINS in trace.wgsl).
+const PLANE_BINS: usize = 2048;
+
+/// Every ray's orbit lies in a plane through the camera and the hole, one of
+/// a fan turning round that axis: which panels each plane of the fan cuts
+/// (a bit per panel, for every bin of angles), so that the tracer reads its
+/// ray's candidates instead of testing every panel. Laid out as the shader's
+/// PlaneBins: the fan's basis (two vectors), then the bins.
+fn plane_bins(g: &Globals, panels: &[GpuPanel]) -> Vec<u32> {
+    use glam::DVec3;
+    use std::f64::consts::PI;
+    let v = |a: [f32; 4]| DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+    let e1 = v(g.cam_pos).normalize();
+    let helper = if e1.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
+    let a1 = e1.cross(helper).normalize();
+    let a2 = e1.cross(a1);
+    let mut out = vec![0u32; 8 + PLANE_BINS];
+    for (k, x) in [a1.x, a1.y, a1.z, 0.0, a2.x, a2.y, a2.z, 0.0].into_iter().enumerate() {
+        out[k] = (x as f32).to_bits();
+    }
+    let bin_w = PI / PLANE_BINS as f64;
+    for (i, p) in panels.iter().enumerate().take(MAX_PANELS as usize) {
+        let bit = 1u32 << i;
+        let (c, ax, ay) = (v(p.center), v(p.ax), v(p.ay));
+        // The panel seen along the axis: a plane at angle chi cuts it if the
+        // line at chi meets its outline there (both through the axis).
+        let flat = |x: DVec3| (x.dot(a1), x.dot(a2));
+        let (cp, cq) = flat(c);
+        let mid = cq.atan2(cp);
+        let (mut lo, mut hi) = (0.0f64, 0.0f64);
+        let mut every = cp.hypot(cq) < 1e-9;
+        let mut nearest = f64::INFINITY;
+        for x in [c + ax + ay, c + ax - ay, c - ax + ay, c - ax - ay] {
+            let (xp, xq) = flat(x);
+            let rho = xp.hypot(xq);
+            nearest = nearest.min(rho);
+            if rho < 1e-9 {
+                every = true;
+            }
+            let d = (xq.atan2(xp) - mid + PI).rem_euclid(2.0 * PI) - PI;
+            lo = lo.min(d);
+            hi = hi.max(d);
+        }
+        // Around the axis (or straddling it): every plane cuts it.
+        if every || hi - lo >= PI - 1e-6 {
+            for b in &mut out[8..] {
+                *b |= bit;
+            }
+            continue;
+        }
+        // The tracer's own test allows 1e-3 of slack; and a bin's worth more.
+        let margin = (2e-3 / nearest.max(1e-6)).min(1.0).asin() + bin_w;
+        let (from, to) = (mid + lo - margin, mid + hi + margin);
+        let first = (from / bin_w).floor() as i64;
+        let last = (to / bin_w).floor() as i64;
+        for n in first..=last.min(first + PLANE_BINS as i64 - 1) {
+            out[8 + n.rem_euclid(PLANE_BINS as i64) as usize] |= bit;
+        }
+    }
+    out
+}
+
+/// Angle of the widest ray of the view from the direction of the hole.
+fn widest_ray(g: &Globals) -> f64 {
+    let v = |a: [f32; 4]| glam::DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+    let inward = -v(g.cam_pos).normalize();
+    let (fwd, right, up) = (v(g.cam_fwd), v(g.cam_right), v(g.cam_up));
+    let (t, aspect) = (g.cam_fwd[3] as f64, g.cam_right[3] as f64);
+    let mut widest = 0.0f64;
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let d = (fwd + right * (x * t * aspect) + up * (y * t)).normalize();
+        widest = widest.max(d.dot(inward).clamp(-1.0, 1.0).acos());
+    }
+    widest
+}
+
+/// The tracer variants (see Renderer::p_trace): marching rays step by
+/// step, and (+ TRACE_LUT) looking them up in the orbit table.
 const TRACE_BLACK_HOLE: usize = 0;
 const TRACE_QUASAR: usize = 1;
 const TRACE_QUASAR_JETS: usize = 2;
+const TRACE_LUT: usize = 3;
+const TRACE_VARIANTS: usize = 5;
 
 /// The quasar jets' bounding cone, rho < JET_CONE_A + JET_CONE_B |y| (must
 /// match trace.wgsl).
@@ -81,10 +198,32 @@ struct Sized {
     bloom: Vec<wgpu::TextureView>,
     hud: wgpu::Texture,
     bg_trace: wgpu::BindGroup,
+    bg_ring: wgpu::BindGroup,
     bg_comp: wgpu::BindGroup,
     bg_down: Vec<wgpu::BindGroup>,
     bg_up: Vec<wgpu::BindGroup>,
     bg_final: wgpu::BindGroup,
+}
+
+/// A render pipeline made the first time it is needed, by whichever thread
+/// asks first: compiling every variant of the tracer up front would hold
+/// the start up for seconds whenever the driver's shader cache is cold
+/// (after an update), and most are never used. Renderer::warm_up makes the
+/// likely ones in the background.
+#[derive(Clone)]
+struct LazyPipeline {
+    cell: Arc<std::sync::OnceLock<wgpu::RenderPipeline>>,
+    make: Arc<dyn Fn() -> wgpu::RenderPipeline + Send + Sync>,
+}
+
+impl LazyPipeline {
+    fn new(make: impl Fn() -> wgpu::RenderPipeline + Send + Sync + 'static) -> Self {
+        Self { cell: Arc::new(std::sync::OnceLock::new()), make: Arc::new(make) }
+    }
+
+    fn get(&self) -> &wgpu::RenderPipeline {
+        self.cell.get_or_init(|| (self.make)())
+    }
 }
 
 /// GPU timestamps around the whole frame, read back a few frames later.
@@ -125,10 +264,35 @@ pub struct Renderer {
     /// Tracers for the quiet black hole, for the quasar's disk, and for its
     /// disk and jets (override constants, so the quiet black hole pays
     /// nothing for the quasar, nor the columns of the screen whose rays
-    /// cannot come near the jets for those). Indexed by TRACE_*.
-    p_trace: [wgpu::RenderPipeline; 3],
-    /// Photon ring rays, the same three ways.
-    p_trace_ring: [wgpu::RenderPipeline; 3],
+    /// cannot come near the jets for those), then the first two with the
+    /// orbit table. Indexed by TRACE_*.
+    p_trace: [LazyPipeline; TRACE_VARIANTS],
+    /// Photon ring rays, the same ways.
+    p_trace_ring: [LazyPipeline; TRACE_VARIANTS],
+    /// At full resolution: the tracer that shades what its rays hit itself
+    /// (no composite pass), and the photon ring's extra rays before it.
+    p_shade: [LazyPipeline; TRACE_VARIANTS],
+    p_ring_emis: [LazyPipeline; TRACE_VARIANTS],
+    bgl_ring: wgpu::BindGroupLayout,
+    /// Always trace into the g-buffer and composite (BLACKHOLE_SPLIT, for
+    /// comparing).
+    split_only: bool,
+    /// The orbit table: samples along each row, each row's metadata, what
+    /// it is made from, and the pass that makes it.
+    orbit_view: wgpu::TextureView,
+    orbit_meta: wgpu::Buffer,
+    orbit_params: wgpu::Buffer,
+    p_orbit: wgpu::ComputePipeline,
+    bg_orbit: wgpu::BindGroup,
+    orbit_built: Option<OrbitBuilt>,
+    /// Which panels each ray's orbital plane can cut (see plane_bins), and
+    /// where in it (see arcs.wgsl), with the pass that works that out.
+    plane_buf: wgpu::Buffer,
+    plane_arcs: wgpu::Buffer,
+    p_arcs: wgpu::ComputePipeline,
+    bg_arcs: wgpu::BindGroup,
+    /// BLACKHOLE_MARCH set: rays are always marched (to compare).
+    march_only: bool,
     p_comp: wgpu::RenderPipeline,
     p_down0: wgpu::RenderPipeline,
     p_down: wgpu::RenderPipeline,
@@ -148,7 +312,9 @@ struct LayerMips {
     reads: Vec<wgpu::BindGroup>,
 }
 
-const PROFILE_PASSES: [&str; 5] = ["trace", "composite", "bloom down", "bloom up", "final"];
+const PROFILE_PASSES: [&str; 6] = ["trace", "composite", "bloom down", "bloom up", "final", "tables"];
+/// The orbit table and panel arcs, timed as one.
+const PROFILE_TABLES: u32 = 5;
 
 // ---------------------------------------------------------------- helpers
 
@@ -261,22 +427,23 @@ fn pipeline(
     entry: &str,
     targets: &[Option<wgpu::ColorTargetState>],
 ) -> wgpu::RenderPipeline {
-    pipeline_with(device, label, layout, module, entry, targets, &[])
+    pipeline_with(device, label, &[layout], module, entry, targets, &[])
 }
 
 /// As `pipeline`, with values for the shader's override constants.
 fn pipeline_with(
     device: &wgpu::Device,
     label: &str,
-    layout: &wgpu::BindGroupLayout,
+    layouts: &[&wgpu::BindGroupLayout],
     module: &wgpu::ShaderModule,
     entry: &str,
     targets: &[Option<wgpu::ColorTargetState>],
     constants: &[(&str, f64)],
 ) -> wgpu::RenderPipeline {
+    let layouts: Vec<_> = layouts.iter().map(|&l| Some(l)).collect();
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[Some(layout)],
+        bind_group_layouts: &layouts,
         immediate_size: 0,
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -306,8 +473,19 @@ fn target(format: wgpu::TextureFormat) -> Option<wgpu::ColorTargetState> {
     Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })
 }
 
+/// A shader's source: the one built in, or for trying changes without a
+/// rebuild, the file of that name in the folder BLACKHOLE_SHADERS names.
+fn shader_source(file: &str, built_in: &'static str) -> std::borrow::Cow<'static, str> {
+    match std::env::var_os("BLACKHOLE_SHADERS") {
+        Some(dir) => std::fs::read_to_string(std::path::Path::new(&dir).join(file))
+            .unwrap_or_else(|e| panic!("BLACKHOLE_SHADERS: cannot read {file}: {e}"))
+            .into(),
+        None => built_in.into(),
+    }
+}
+
 fn shader(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
-    let src = format!("{}\n{}", include_str!("shaders/common.wgsl"), body);
+    let src = format!("{}\n{}", shader_source("common.wgsl", include_str!("shaders/common.wgsl")), body);
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -530,8 +708,17 @@ impl Renderer {
                 sampler_entry(5),
                 tex_entry(6, D::D2Array, true),
                 tex_entry(7, D::D2Array, true),
+                tex_entry(8, D::D2, false),
+                storage_entry(9),
+                storage_entry(10),
+                storage_entry(11),
+                tex_entry(12, D::Cube, true),
+                sampler_entry(13),
             ],
         );
+        // The tracer that shades (at full resolution) also reads the photon
+        // ring's extra rays, traced before it into the g-buffer's emission.
+        let bgl_ring = bgl("trace ring", &[tex_entry(0, D::D2, true)]);
         let bgl_comp = bgl(
             "composite",
             &[
@@ -559,46 +746,213 @@ impl Renderer {
             ],
         );
 
-        let m_trace = shader(&device, "trace", include_str!("shaders/trace.wgsl"));
-        let m_comp = shader(&device, "composite", include_str!("shaders/composite.wgsl"));
-        let m_bloom = shader(&device, "bloom", include_str!("shaders/bloom.wgsl"));
-        let m_final = shader(&device, "final", include_str!("shaders/final.wgsl"));
-        let m_mip = shader(&device, "mip", include_str!("shaders/mip.wgsl"));
+        let shade_src = shader_source("shade.wgsl", include_str!("shaders/shade.wgsl"));
+        let m_trace = shader(
+            &device,
+            "trace",
+            &format!("{}\n{shade_src}", shader_source("trace.wgsl", include_str!("shaders/trace.wgsl"))),
+        );
+        let m_comp = shader(
+            &device,
+            "composite",
+            &format!("{}\n{shade_src}", shader_source("composite.wgsl", include_str!("shaders/composite.wgsl"))),
+        );
+        let m_bloom = shader(&device, "bloom", &shader_source("bloom.wgsl", include_str!("shaders/bloom.wgsl")));
+        let m_final = shader(&device, "final", &shader_source("final.wgsl", include_str!("shaders/final.wgsl")));
+        let m_mip = shader(&device, "mip", &shader_source("mip.wgsl", include_str!("shaders/mip.wgsl")));
         let bgl_mip = bgl("mip", &[tex_entry(0, D::D2, true), sampler_entry(1)]);
         let p_mip = pipeline(&device, "mip", &bgl_mip, &m_mip, "fs_mip", &[target(wgpu::TextureFormat::Rgba8UnormSrgb)]);
 
         let variant = |v: usize| {
             let on = |b: bool| if b { 1.0 } else { 0.0 };
-            [("QDISK", on(v != TRACE_BLACK_HOLE)), ("JETS", on(v == TRACE_QUASAR_JETS))]
+            let lut = v >= TRACE_LUT;
+            let v = if lut { v - TRACE_LUT } else { v };
+            [("QDISK", on(v != TRACE_BLACK_HOLE)), ("JETS", on(v == TRACE_QUASAR_JETS)), ("LUT", on(lut))]
         };
-        let p_trace = [0, 1, 2].map(|v| {
-            pipeline_with(&device, "trace", &bgl_trace, &m_trace, "fs_trace", &[target(HDR), target(ATTR)], &variant(v))
-        });
+        // The tracer's pipelines, each variant made when it is first needed
+        // (see LazyPipeline and Renderer::warm_up).
+        let lazy = |label: &'static str, layouts: &[&wgpu::BindGroupLayout], entry: &'static str, targets: &[Option<wgpu::ColorTargetState>]| {
+            let layouts: Vec<wgpu::BindGroupLayout> = layouts.iter().map(|&l| l.clone()).collect();
+            [0, 1, 2, 3, 4].map(|v| {
+                let (device, module, layouts, targets) = (device.clone(), m_trace.clone(), layouts.clone(), targets.to_vec());
+                let constants = variant(v);
+                LazyPipeline::new(move || {
+                    let layouts: Vec<&wgpu::BindGroupLayout> = layouts.iter().collect();
+                    pipeline_with(&device, label, &layouts, &module, entry, &targets, &constants)
+                })
+            })
+        };
+        let p_trace = lazy("trace", &[&bgl_trace], "fs_trace", &[target(HDR), target(ATTR)]);
+        let p_shade = lazy("trace and shade", &[&bgl_trace, &bgl_ring], "fs_trace_shade", &[target(HDR)]);
         // Photon ring: four more rays' emission, each a fifth, added on.
         let ring_blend = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
-        let p_trace_ring = [0, 1, 2].map(|v| {
-            pipeline_with(
-                &device,
-                "trace ring",
-                &bgl_trace,
-                &m_trace,
-                "fs_trace_ring",
-                &[
-                    Some(wgpu::ColorTargetState {
-                        format: HDR,
-                        blend: Some(wgpu::BlendState { color: ring_blend, alpha: ring_blend }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    }),
-                    Some(wgpu::ColorTargetState { format: ATTR, blend: None, write_mask: wgpu::ColorWrites::empty() }),
-                ],
-                &variant(v),
-            )
-        });
+        let p_trace_ring = lazy(
+            "trace ring",
+            &[&bgl_trace],
+            "fs_trace_ring",
+            &[
+                Some(wgpu::ColorTargetState {
+                    format: HDR,
+                    blend: Some(wgpu::BlendState { color: ring_blend, alpha: ring_blend }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState { format: ATTR, blend: None, write_mask: wgpu::ColorWrites::empty() }),
+            ],
+        );
+        // Before the tracer that shades (no clear: the first ray's draw has
+        // a blend constant of 0, replacing what was there, the others 1).
+        let ring_first_blend = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::Constant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let p_ring_emis = lazy(
+            "ring rays",
+            &[&bgl_trace],
+            "fs_ring_emis",
+            &[Some(wgpu::ColorTargetState {
+                format: HDR,
+                blend: Some(wgpu::BlendState { color: ring_first_blend, alpha: ring_first_blend }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        );
         let p_comp = pipeline(&device, "composite", &bgl_comp, &m_comp, "fs_composite", &[target(HDR)]);
+
+        // The orbit table and the compute pass that fills it.
+        let orbit_tex = texture(
+            &device,
+            "orbit table",
+            ORBIT_COLS,
+            ORBIT_ROWS,
+            1,
+            1,
+            wgpu::TextureFormat::Rgba32Float,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let orbit_view = view(&orbit_tex, None);
+        let orbit_meta = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("orbit rows"),
+            size: ORBIT_ROWS as u64 * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let orbit_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("orbit params"),
+            size: std::mem::size_of::<OrbitParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bgl_orbit = bgl(
+            "orbit",
+            &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        view_dimension: D::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        );
+        let bg_orbit = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("orbit"),
+            layout: &bgl_orbit,
+            entries: &[
+                res(0, orbit_params.as_entire_binding()),
+                res(1, wgpu::BindingResource::TextureView(&orbit_view)),
+                res(2, orbit_meta.as_entire_binding()),
+            ],
+        });
+        let plane_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("plane bins"),
+            size: (8 + PLANE_BINS) as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let plane_arcs = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("plane arcs"),
+            size: (PLANE_BINS * MAX_PANELS as usize) as u64 * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let compute_buf = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let bgl_arcs = bgl(
+            "arcs",
+            &[
+                compute_buf(0, wgpu::BufferBindingType::Uniform),
+                compute_buf(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                compute_buf(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                compute_buf(3, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        );
+        let bg_arcs = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("arcs"),
+            layout: &bgl_arcs,
+            entries: &[
+                res(0, globals_buf.as_entire_binding()),
+                res(1, panel_buf.as_entire_binding()),
+                res(2, plane_buf.as_entire_binding()),
+                res(3, plane_arcs.as_entire_binding()),
+            ],
+        });
+        let m_arcs = shader(&device, "arcs", &shader_source("arcs.wgsl", include_str!("shaders/arcs.wgsl")));
+        let p_arcs = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("arcs"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("arcs"),
+                bind_group_layouts: &[Some(&bgl_arcs)],
+                immediate_size: 0,
+            })),
+            module: &m_arcs,
+            entry_point: Some("cs_arcs"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let m_orbit = shader(&device, "orbit", &shader_source("orbit.wgsl", include_str!("shaders/orbit.wgsl")));
+        let p_orbit = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("orbit"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("orbit"),
+                bind_group_layouts: &[Some(&bgl_orbit)],
+                immediate_size: 0,
+            })),
+            module: &m_orbit,
+            entry_point: Some("cs_orbit"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let p_down0 = pipeline(&device, "bloom down 0", &bgl_bloom, &m_bloom, "fs_down_first", &[target(HDR)]);
         let p_down = pipeline(&device, "bloom down", &bgl_bloom, &m_bloom, "fs_down", &[target(HDR)]);
         let additive = wgpu::BlendComponent {
@@ -650,7 +1004,7 @@ impl Renderer {
             }
         });
 
-        Renderer {
+        let renderer = Renderer {
             noise_view: view(&noise_tex, None),
             lut_view: view(&lut_tex, None),
             nebula_view: view(&nebula_tex, Some(D::Cube)),
@@ -675,6 +1029,21 @@ impl Renderer {
             bgl_final,
             p_trace,
             p_trace_ring,
+            p_shade,
+            p_ring_emis,
+            bgl_ring,
+            split_only: std::env::var_os("BLACKHOLE_SPLIT").is_some(),
+            orbit_view,
+            orbit_meta,
+            orbit_params,
+            p_orbit,
+            bg_orbit,
+            orbit_built: None,
+            plane_buf,
+            plane_arcs,
+            p_arcs,
+            bg_arcs,
+            march_only: std::env::var_os("BLACKHOLE_MARCH").is_some(),
             p_comp,
             p_down0,
             p_down,
@@ -684,6 +1053,29 @@ impl Renderer {
             timer,
             profile: None,
             profile_ms: Vec::new(),
+        };
+        renderer.warm_up();
+        renderer
+    }
+
+    /// Makes, in the background, the tracer's pipelines this session is
+    /// likely to need, the likeliest first: the black hole's at full and at
+    /// lower resolution, then the quasar's.
+    fn warm_up(&self) {
+        let lut = if self.march_only { 0 } else { TRACE_LUT };
+        let mut order = Vec::new();
+        for v in [TRACE_BLACK_HOLE + lut, TRACE_QUASAR + lut, TRACE_QUASAR_JETS] {
+            for p in [&self.p_shade, &self.p_ring_emis, &self.p_trace, &self.p_trace_ring] {
+                order.push(p[v].clone());
+            }
+        }
+        let spawned = std::thread::Builder::new().name("pipelines".into()).spawn(move || {
+            for p in order {
+                p.get();
+            }
+        });
+        if let Err(e) = spawned {
+            eprintln!("cannot make the tracer's pipelines in the background: {e}");
         }
     }
 
@@ -778,7 +1170,18 @@ impl Renderer {
                 res(5, wgpu::BindingResource::Sampler(&self.samp_clamp)),
                 res(6, tv(&self.win_view)),
                 res(7, tv(&self.card_view)),
+                res(8, tv(&self.orbit_view)),
+                res(9, self.orbit_meta.as_entire_binding()),
+                res(10, self.plane_buf.as_entire_binding()),
+                res(11, self.plane_arcs.as_entire_binding()),
+                res(12, tv(&self.nebula_view)),
+                res(13, wgpu::BindingResource::Sampler(&self.samp_aniso)),
             ],
+        });
+        let bg_ring = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("trace ring"),
+            layout: &self.bgl_ring,
+            entries: &[res(0, tv(&g_emis))],
         });
         let bg_comp = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite"),
@@ -816,7 +1219,7 @@ impl Renderer {
                 res(4, wgpu::BindingResource::Sampler(&self.samp_clamp)),
             ],
         });
-        self.sized = Some(Sized { w, h, g_emis, g_attr, hdr, bloom, hud, bg_trace, bg_comp, bg_down, bg_up, bg_final });
+        self.sized = Some(Sized { w, h, g_emis, g_attr, hdr, bloom, hud, bg_trace, bg_ring, bg_comp, bg_down, bg_up, bg_final });
     }
 
     /// Uploads a panel texture (all mip levels) into a layer.
@@ -918,12 +1321,58 @@ impl Renderer {
 
     /// Records one frame into a command buffer. The trace pass covers the
     /// top-left `trace` pixels of the g-buffer.
+    /// Makes sure the orbit table fits this frame: made for the camera's
+    /// distance, followed out far enough, and holding every ray of the view.
+    /// Returns Some when it must be made again (the caller runs the pass).
+    fn orbit_table(&mut self, g: &Globals) -> Option<()> {
+        let r0 = g.cam_pos[3];
+        let esc_u = g.look[3];
+        let widest = widest_ray(g) as f32;
+        if let Some(b) = &self.orbit_built {
+            let same_r0 = (b.r0 - r0).abs() <= 1e-6 * r0;
+            let far_enough = esc_u >= b.esc_u && esc_u <= b.esc_u * 1.7;
+            let wide_enough = widest <= b.psi_max && widest >= b.psi_max * 0.6;
+            if same_r0 && far_enough && wide_enough {
+                return None;
+            }
+        }
+        // Some room either way, so that moving panels and turning the camera
+        // do not make it again every frame.
+        let esc = esc_u * 0.8;
+        let psi_max = (widest as f64 * 1.1 + 0.02).min(std::f64::consts::PI);
+        let r = r0 as f64;
+        let b_crit = 1.5 * 3f64.sqrt();
+        let psi_c = (b_crit * (1.0 - 1.0 / r).max(0.0).sqrt() / r).min(1.0).asin();
+        let (x_lo, x_hi) = (-psi_c, psi_max - psi_c);
+        let (g_lo, g_hi) = (orbit_map(x_lo), orbit_map(x_hi));
+        let g_step = (g_hi - g_lo) / (ORBIT_ROWS - 1) as f64;
+        let params = OrbitParams {
+            r0,
+            esc_u: esc,
+            g_lo: g_lo as f32,
+            g_step: g_step as f32,
+            cos_c: psi_c.cos() as f32,
+            sin_c: psi_c.sin() as f32,
+            x_lo: x_lo as f32,
+            x_hi: x_hi as f32,
+        };
+        self.queue.write_buffer(&self.orbit_params, 0, bytemuck::bytes_of(&params));
+        self.orbit_built = Some(OrbitBuilt {
+            r0,
+            esc_u: esc,
+            psi_max: psi_max as f32,
+            orbit: [g_lo as f32, (1.0 / g_step) as f32, psi_c.cos() as f32, psi_c.sin() as f32],
+        });
+        Some(())
+    }
+
     pub fn render(
         &mut self,
         target_view: &wgpu::TextureView,
         globals: &Globals,
         panels: &[GpuPanel],
     ) -> wgpu::CommandBuffer {
+        let rebuild = if self.march_only { None } else { self.orbit_table(globals) };
         let s = self.sized.as_ref().expect("resize() before render()");
         let tw = (globals.res[2] as u32).clamp(1, s.w);
         let th = (globals.res[3] as u32).clamp(1, s.h);
@@ -935,11 +1384,15 @@ impl Renderer {
         });
         let mut globals = *globals;
         globals.ring = [if ring.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        if let Some(b) = &self.orbit_built {
+            globals.orbit = b.orbit;
+        }
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         if !panels.is_empty() {
             let n = panels.len().min(MAX_PANELS as usize);
             self.queue.write_buffer(&self.panel_buf, 0, bytemuck::cast_slice(&panels[..n]));
         }
+        self.queue.write_buffer(&self.plane_buf, 0, bytemuck::cast_slice(&plane_bins(&globals, panels)));
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
 
@@ -975,53 +1428,168 @@ impl Renderer {
                 end_of_pass_write_index: end.then_some(pass as u32 * 2 + 1),
             })
         };
-        {
+        // The tables come first: the orbit table when it is made again, and
+        // every frame the panels' arcs. The frame's GPU time starts with them.
+        let (orbit_pass, arcs_pass) = (rebuild.is_some(), self.orbit_built.is_some() && !self.march_only);
+        let table_ts = |first: bool, last: bool| match prof {
+            Some(q) => (first || last).then(|| wgpu::ComputePassTimestampWrites {
+                query_set: q,
+                beginning_of_pass_write_index: first.then_some(PROFILE_TABLES * 2),
+                end_of_pass_write_index: last.then_some(PROFILE_TABLES * 2 + 1),
+            }),
+            None => (timing && first).then(|| wgpu::ComputePassTimestampWrites {
+                query_set: qs.unwrap(),
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: None,
+            }),
+        };
+        if orbit_pass {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("orbit"),
+                timestamp_writes: table_ts(true, !arcs_pass),
+            });
+            pass.set_pipeline(&self.p_orbit);
+            pass.set_bind_group(0, &self.bg_orbit, &[]);
+            pass.dispatch_workgroups(ORBIT_ROWS.div_ceil(64), 1, 1);
+        }
+        if arcs_pass {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("arcs"),
+                timestamp_writes: table_ts(!orbit_pass, true),
+            });
+            pass.set_pipeline(&self.p_arcs);
+            pass.set_bind_group(0, &self.bg_arcs, &[]);
+            pass.dispatch_workgroups((PLANE_BINS as u32 * MAX_PANELS as u32).div_ceil(64), 1, 1);
+        }
+        // Columns whose rays may meet the quasar jets get the tracer with
+        // jets, the rest the lean one. The draws must not overlap: a draw
+        // over pixels another one is still tracing waits for it. The
+        // quasar's tracers as long as any of it shows (at a quasar amount of
+        // 0 they draw the quiet disk, so the two kinds of column always
+        // agree).
+        let jets = globals.jet2[0] > 0.0;
+        let mut lean = if jets || globals.qdisk[3] > 0.0 { TRACE_QUASAR } else { TRACE_BLACK_HOLE };
+        if self.orbit_built.is_some() && !self.march_only {
+            lean += TRACE_LUT;
+        }
+        let strip = if jets { jet_strip(&globals) } else { None };
+        let parts = match strip {
+            Some((xa, xb)) => [(lean, 0, xa), (TRACE_QUASAR_JETS, xa, xb), (lean, xb, tw)],
+            None => [(lean, 0, tw), (lean, 0, 0), (lean, 0, 0)],
+        };
+        let parts = parts.map(|(p, x0, x1)| (p, x0, x1.min(tw)));
+        let parts = parts.iter().filter(|&&(_, x0, x1)| x1 > x0);
+        // The photon ring's extra rays, as draws of four instances; or, with
+        // `replace`, a draw of the first that replaces what the target
+        // held and one of the other three that adds to it (p_ring_emis).
+        let ring_draws = |pass: &mut wgpu::RenderPass<'_>, pipelines: &[LazyPipeline; TRACE_VARIANTS], replace: bool| {
+            if let Some((x, y, w, h)) = ring {
+                for &(p, x0, x1) in parts.clone() {
+                    let (a, b) = (x0.max(x), x1.min(x + w));
+                    if b > a {
+                        pass.set_pipeline(pipelines[p].get());
+                        pass.set_scissor_rect(a, y, b - a, h);
+                        if replace {
+                            pass.set_blend_constant(wgpu::Color::TRANSPARENT);
+                            pass.draw(0..3, 0..1);
+                            pass.set_blend_constant(wgpu::Color::WHITE);
+                            pass.draw(0..3, 1..4);
+                        } else {
+                            pass.draw(0..3, 0..4);
+                        }
+                    }
+                }
+            }
+        };
+        // Clearing a target costs about as much as drawing it here, so
+        // passes that draw every pixel keep what was there. The HDR image
+        // is cleared only for the letterbox bars, which nothing draws (and
+        // which must not glow).
+        let keep = wgpu::LoadOp::Load;
+        let hdr_load = if vy0 > 0 || vy1 < s.h { clear } else { keep };
+        let tables_first = orbit_pass || arcs_pass;
+
+        // At full resolution the tracer shades what its rays hit itself, and
+        // there is no composite pass (see fs_trace_shade).
+        let fused = tw == s.w && th == s.h && !self.split_only;
+        let ring_first = fused && ring.is_some();
+        if ring_first {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("trace"),
-                color_attachments: &[color_attachment(&s.g_emis, clear), color_attachment(&s.g_attr, clear)],
+                label: Some("ring rays"),
+                color_attachments: &[color_attachment(&s.g_emis, keep)],
                 depth_stencil_attachment: None,
-                timestamp_writes: if prof.is_some() { pw(0, true, true) } else { ts(true) },
+                timestamp_writes: match prof {
+                    Some(_) => pw(0, true, false),
+                    None if tables_first => None,
+                    None => ts(true),
+                },
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            // Columns whose rays may meet the quasar jets get the tracer with
-            // jets, the rest the lean one. The draws must not overlap: a
-            // draw over pixels another one is still tracing waits for it.
-            // The quasar's tracers as long as any of it shows (at a quasar
-            // amount of 0 they draw the quiet disk, so the two kinds of
-            // column always agree).
-            let jets = globals.jet2[0] > 0.0;
-            let lean = if jets || globals.qdisk[3] > 0.0 { TRACE_QUASAR } else { TRACE_BLACK_HOLE };
-            let strip = if jets { jet_strip(&globals) } else { None };
-            let parts = match strip {
-                Some((xa, xb)) => [(lean, 0, xa), (TRACE_QUASAR_JETS, xa, xb), (lean, xb, tw)],
-                None => [(lean, 0, tw), (lean, 0, 0), (lean, 0, 0)],
-            };
             pass.set_bind_group(0, &s.bg_trace, &[]);
             pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
-            for &(p, x0, x1) in &parts {
-                let x1 = x1.min(tw);
-                if x1 > x0 {
-                    pass.set_pipeline(&self.p_trace[p]);
+            ring_draws(&mut pass, &self.p_ring_emis, true);
+        }
+        if fused {
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("trace and shade"),
+                    color_attachments: &[color_attachment(&s.hdr, hdr_load)],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: match prof {
+                        Some(_) => pw(0, !ring_first, true),
+                        None if tables_first || ring_first => None,
+                        None => ts(true),
+                    },
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &s.bg_trace, &[]);
+                pass.set_bind_group(1, &s.bg_ring, &[]);
+                pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
+                for &(p, x0, x1) in parts.clone() {
+                    pass.set_pipeline(self.p_shade[p].get());
                     pass.set_scissor_rect(x0, ty0, x1 - x0, ty1 - ty0);
                     pass.draw(0..3, 0..1);
                 }
             }
-            if let Some((x, y, w, h)) = ring {
-                for &(p, x0, x1) in &parts {
-                    let (a, b) = (x0.max(x), x1.min(x + w));
-                    if b > a {
-                        pass.set_pipeline(&self.p_trace_ring[p]);
-                        pass.set_scissor_rect(a, y, b - a, h);
-                        pass.draw(0..3, 0..4);
-                    }
-                }
+            // The composite's entry in the profile: nothing.
+            if let Some(q) = prof {
+                enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("no composite"),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: q,
+                        beginning_of_pass_write_index: Some(2),
+                        end_of_pass_write_index: Some(3),
+                    }),
+                });
             }
-        }
-        {
+        } else {
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("trace"),
+                    color_attachments: &[color_attachment(&s.g_emis, keep), color_attachment(&s.g_attr, keep)],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: match prof {
+                        Some(_) => pw(0, true, true),
+                        None if tables_first => None,
+                        None => ts(true),
+                    },
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &s.bg_trace, &[]);
+                pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
+                for &(p, x0, x1) in parts.clone() {
+                    pass.set_pipeline(self.p_trace[p].get());
+                    pass.set_scissor_rect(x0, ty0, x1 - x0, ty1 - ty0);
+                    pass.draw(0..3, 0..1);
+                }
+                ring_draws(&mut pass, &self.p_trace_ring, false);
+            }
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite"),
-                color_attachments: &[color_attachment(&s.hdr, clear)],
+                color_attachments: &[color_attachment(&s.hdr, hdr_load)],
                 depth_stencil_attachment: None,
                 timestamp_writes: pw(1, true, true),
                 occlusion_query_set: None,
@@ -1035,7 +1603,7 @@ impl Renderer {
         for i in 0..BLOOM_LEVELS {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom down"),
-                color_attachments: &[color_attachment(&s.bloom[i], clear)],
+                color_attachments: &[color_attachment(&s.bloom[i], keep)],
                 depth_stencil_attachment: None,
                 timestamp_writes: pw(2, i == 0, i == BLOOM_LEVELS - 1),
                 occlusion_query_set: None,
@@ -1061,7 +1629,7 @@ impl Renderer {
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("final"),
-                color_attachments: &[color_attachment(target_view, clear)],
+                color_attachments: &[color_attachment(target_view, keep)],
                 depth_stencil_attachment: None,
                 timestamp_writes: if prof.is_some() { pw(4, true, true) } else { ts(false) },
                 occlusion_query_set: None,

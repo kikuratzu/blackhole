@@ -308,6 +308,7 @@ fn make_globals(
             q,
         ],
         cine: [letterbox_bar(full, look.letterbox) as f32, 0.0, 0.0, 0.0],
+        orbit: [0.0; 4],
     }
 }
 
@@ -531,6 +532,11 @@ struct Input {
     hover: Option<usize>,
 }
 
+/// The largest ray resolution below full (see App::lower_scale), and the
+/// shortest wait before full resolution is tried again, in seconds.
+const SPLIT_MAX: f32 = 0.75;
+const FULL_RETRY_MIN: f64 = 3.0;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Quality {
     Auto,
@@ -560,6 +566,10 @@ struct Running {
     late_time: f64,
     ontime_time: f64,
     adjust_timer: f64,
+    /// When full resolution may be tried again (seconds since the start),
+    /// and how long to wait the next time it proves too slow.
+    full_retry: f64,
+    full_backoff: f64,
     fps_frames: u32,
     fps_timer: f64,
     fps: f32,
@@ -679,7 +689,7 @@ impl App {
             hud,
             input: Input::default(),
             quality: self.args.scale.map(Quality::Fixed).unwrap_or(Quality::Auto),
-            scale: self.args.scale.unwrap_or(0.6),
+            scale: self.args.scale.unwrap_or(1.0),
             gpu_ms: None,
             frame_ms: 16.7,
             cpu_ms: 0.0,
@@ -688,6 +698,8 @@ impl App {
             late_time: 0.0,
             ontime_time: 0.0,
             adjust_timer: 0.0,
+            full_retry: 0.0,
+            full_backoff: FULL_RETRY_MIN,
             fps_frames: 0,
             fps_timer: 0.0,
             fps: 0.0,
@@ -1094,11 +1106,10 @@ impl Running {
         let Some(ms) = self.gpu_ms else {
             // No GPU timer: steer by the frame time alone.
             if late {
-                self.scale *= 0.93;
+                self.lower_scale(0.93);
             } else if self.frame_ms < self.period_ms * 1.08 {
-                self.scale *= 1.01;
+                self.raise_scale(1.01);
             }
-            self.scale = self.scale.clamp(0.35, 1.0);
             return;
         };
         if self.late_time > 1.0 && ms < self.period_ms * self.budget * 1.1 {
@@ -1111,11 +1122,41 @@ impl Running {
         let target = self.period_ms * self.budget;
         // Trace cost grows with the square of the scale.
         if ms > target * 1.06 {
-            self.scale *= (target / ms).sqrt().clamp(0.8, 0.98);
+            self.lower_scale((target / ms).sqrt().clamp(0.8, 0.98));
+        } else if self.scale >= 1.0 {
+            // Full resolution holds: the next time it is given up, try it
+            // again sooner.
+            self.full_backoff = (self.full_backoff * 0.9).max(FULL_RETRY_MIN);
         } else if ms < target * 0.85 {
-            self.scale *= (target / ms).sqrt().clamp(1.0, 1.04);
+            self.raise_scale((target / ms).sqrt().clamp(1.0, 1.04));
         }
-        self.scale = self.scale.clamp(0.35, 1.0);
+    }
+
+    // At full resolution the tracer shades what its rays hit itself, and
+    // the composite pass is left out: that costs about what SPLIT_MAX of
+    // full resolution does with it. So the scale is either 1 or at most
+    // that, and full resolution is tried whenever the scale has reached
+    // SPLIT_MAX with time to spare, less often each time it proves too
+    // slow.
+    fn lower_scale(&mut self, by: f32) {
+        if self.scale >= 1.0 {
+            self.scale = SPLIT_MAX;
+            self.full_retry = self.start.elapsed().as_secs_f64() + self.full_backoff;
+            self.full_backoff = (self.full_backoff * 2.0).min(60.0);
+        } else {
+            self.scale = (self.scale * by).max(0.35);
+        }
+    }
+
+    fn raise_scale(&mut self, by: f32) {
+        let up = self.scale * by;
+        if up <= SPLIT_MAX {
+            self.scale = up;
+        } else if self.scale < SPLIT_MAX {
+            self.scale = SPLIT_MAX;
+        } else if self.start.elapsed().as_secs_f64() >= self.full_retry {
+            self.scale = 1.0;
+        }
     }
 
     fn frame_tick(&mut self, fonts: &Fonts) {
