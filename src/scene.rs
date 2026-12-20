@@ -278,6 +278,37 @@ impl PanelObj {
     }
 }
 
+/// Where a panel at `pos` of half size `half` shows from `b`: its middle
+/// and half sizes in halves of the view, and how far it is ahead.
+struct OnScreen {
+    x: f64,
+    y: f64,
+    hw: f64,
+    hh: f64,
+    z: f64,
+}
+
+impl OnScreen {
+    fn area(&self) -> f64 {
+        4.0 * self.hw * self.hh
+    }
+
+    fn overlap(&self, o: &OnScreen) -> f64 {
+        let ox = ((self.x + self.hw).min(o.x + o.hw) - (self.x - self.hw).max(o.x - o.hw)).max(0.0);
+        let oy = ((self.y + self.hh).min(o.y + o.hh) - (self.y - self.hh).max(o.y - o.hh)).max(0.0);
+        ox * oy
+    }
+}
+
+fn on_screen(b: &Basis, pos: DVec3, half: DVec2) -> Option<OnScreen> {
+    let d = pos - b.pos;
+    let z = d.dot(b.fwd);
+    (z > 0.1).then(|| {
+        let (sx, sy) = (z * b.tan_half * b.aspect, z * b.tan_half);
+        OnScreen { x: d.dot(b.right) / sx, y: d.dot(b.up) / sy, hw: half.x / sx, hh: half.y / sy, z }
+    })
+}
+
 pub fn geom(p: &PanelObj, b: &Basis) -> Geom {
     let k = p.shrink * p.appear_scale();
     let ax = b.right * (p.half.x * k);
@@ -705,6 +736,80 @@ impl Scene {
             .map(|k| spot(k as f64))
             .find(|s| taken.iter().all(|t| t.distance(*s) > 0.3))
             .unwrap_or_else(|| spot(0.0))
+    }
+
+    /// Whether panel `i` is in sight from `b`: on screen, in front of the
+    /// hole, and not a speck.
+    pub fn in_sight(&self, i: usize, b: &Basis) -> bool {
+        let Some(p) = self.panels.get(i) else { return false };
+        if p.gone || p.leaving || p.dead || matches!(p.motion, Motion::Falling { .. }) {
+            return false;
+        }
+        let Some(r) = on_screen(b, p.pos, p.half) else { return false };
+        r.x.abs() < 0.9 && r.y.abs() < 0.9 && r.hh > 0.08 && r.z < self.cam.dist
+    }
+
+    /// Puts program window `i` in front of the program windows it overlaps
+    /// on screen (seen from `b`). They trade distances, each moving along
+    /// its line of sight: none moves on screen, and switching back and
+    /// forth does not make them creep nearer.
+    pub fn raise(&mut self, i: usize, b: &Basis) {
+        let at = |p: &PanelObj| match p.motion {
+            Motion::Homing { target, .. } => target,
+            Motion::Parked { anchor } => anchor,
+            _ => p.pos,
+        };
+        let Some(p) = self.panels.get(i) else { return };
+        let Some(me) = on_screen(b, at(p), p.half) else { return };
+        let mut group = vec![(i, me.z)];
+        for (j, q) in self.panels.iter().enumerate() {
+            let settled = matches!(q.motion, Motion::Parked { .. } | Motion::Homing { .. });
+            if j == i || !q.is_app() || q.gone || q.leaving || q.dead || !settled {
+                continue;
+            }
+            let Some(o) = on_screen(b, at(q), q.half) else { continue };
+            if o.z < me.z && me.overlap(&o) > 0.1 * me.area() {
+                group.push((j, o.z));
+            }
+        }
+        if group.len() < 2 {
+            return;
+        }
+        let mut depths: Vec<f64> = group.iter().map(|g| g.1).collect();
+        depths.sort_by(f64::total_cmp);
+        let mut order: Vec<(usize, f64)> = group[1..].to_vec();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        order.insert(0, group[0]);
+        for ((j, z_old), z_new) in order.into_iter().zip(depths) {
+            let p = &mut self.panels[j];
+            let target = b.pos + (at(p) - b.pos) * (z_new / z_old);
+            p.vel = DVec3::ZERO;
+            p.motion = Motion::Homing { target, orbit_vel: None };
+        }
+    }
+
+    /// Brings panel `i` in front of the camera, where it can be read or used
+    /// (out of the hole again if it fell in), to stay there.
+    pub fn bring_forward(&mut self, i: usize) {
+        let Some(p) = self.panels.get(i) else { return };
+        if p.leaving || p.dead {
+            return;
+        }
+        let taken: Vec<DVec3> =
+            self.panels.iter().enumerate().filter(|&(j, q)| j != i && q.in_use()).map(|(_, q)| q.pos).collect();
+        let spot = self.app_spot(p.half, &taken);
+        let p = &mut self.panels[i];
+        p.gone = false;
+        p.stretch = 1.0;
+        p.shrink = 1.0;
+        if matches!(p.motion, Motion::Falling { .. }) || p.fade < 0.05 {
+            let a = p.phase;
+            p.pos = DVec3::new(a.cos() * 60.0, 8.0, a.sin() * 60.0 + 30.0);
+            p.fade = 1.0;
+            p.appear = 0.0;
+        }
+        p.vel = DVec3::ZERO;
+        p.motion = Motion::Homing { target: spot, orbit_vel: None };
     }
 
     /// The first texture layer of `kind` (out of `layers`) no panel uses.

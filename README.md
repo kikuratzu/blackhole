@@ -71,11 +71,18 @@ and each window is a panel you use as you would on the desktop. Its pixels are
 shown as the program drew them, without the film look.
 
 - **T** starts a terminal inside (`$TERMINAL`, else kitty, foot or alacritty).
-  Anything you start from it opens inside as well.
-- **W** starts Firefox inside, with your profile. If Firefox is already open on
-  your desktop (where a plain start would open its window), it gets a profile
-  of the black hole's own instead, in `~/.local/share/blackhole/firefox`;
-  close the other one first to use yours.
+  Anything you start from it opens inside as well. kitty opens with a tab in
+  the folder of each kitty terminal open on your desktop.
+- **W** starts Firefox inside, with your profile. If Firefox is open on your
+  desktop, W asks first: **W again** closes it there and opens it inside with
+  all its windows and tabs (Firefox's own session restore brings them back).
+- **/** or **Alt+Space** opens a search over the windows and tabs you have and
+  the programs installed. **Enter** goes to the window or tab, or starts the
+  program inside. If Firefox, Discord or Vesktop is open on your desktop,
+  Enter asks first: Enter again closes it there and opens it inside (Firefox
+  with its tabs, Discord still signed in).
+- **Alt+Tab** switches between the programs inside, as on a desktop (held:
+  Tab and Shift+Tab choose, letting go of Alt switches).
 - `--run "program args"` starts a program inside when the black hole opens
   (more than once for more programs). Programs started with
   `WAYLAND_DISPLAY=blackhole-1` (the help shows the name) open inside too.
@@ -88,11 +95,21 @@ shown as the program drew them, without the film look.
 - Quitting the black hole closes the programs inside it, so with any open,
   quitting asks twice.
 
-Programs inside draw on the CPU (the compositor shares no GPU memory with
-them): fine for terminals, browsers and most programs, slower for games and
-video. Not yet: copy and paste with the rest of the desktop (between programs
-inside it works), X11-only programs (Discord, Steam, ...), and this on
-Windows.
+Most programs run inside: GTK and Qt programs, Electron ones (VS Code,
+Discord, ...), mpv, and, if
+[xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite) is
+installed (as niri uses it), programs that know only X11, such as Steam and
+its games, Java and Wine programs, and xterm. These get an X display of the
+black hole's own, which starts when the first of them does. Programs that run
+one copy at a time (Steam, GNOME's apps, ...) open where that copy already
+runs: close it on the desktop first.
+
+Programs inside draw with the GPU where they can, into buffers in main
+memory that the black hole reads as they are drawn, so browsers and terminals
+take little processor time; each picture is still copied once, which games and
+full-screen video feel. Not yet: games that capture the mouse (to turn a
+camera), copy and paste with the rest of the desktop (between programs inside
+it works), and this on Windows.
 
 ## Firefox tabs
 
@@ -101,6 +118,14 @@ every 15 seconds or so, so the tab panels follow your tabs with a delay. With
 the Black hole Firefox extension (in the `firefox` folder) they follow Firefox
 at once. The extension only tells the app which tabs are open: it never
 opens, switches or closes a tab.
+
+When Firefox runs inside the black hole, a **click on a tab** (or Enter on one
+in the search) switches it to that tab. The black hole does this with
+Firefox's own keys, as you could: Alt+1 to Alt+8 for the first eight tabs,
+Alt+9 for the last, and for the others the tab strip (reached from the address
+bar with Shift+Tab, where Ctrl+arrows move along without opening anything).
+The tabs between are not loaded. Tabs of a Firefox on your desktop are never
+switched: W moves Firefox inside first.
 
 1. Install the app once with `--install` (see above). This also lets Firefox
    start it for the extension, and writes the extension, ready to add, to
@@ -134,6 +159,9 @@ Press **H** in the app for the full list.
 | Scroll | zoom |
 | T, W | a terminal, Firefox, running inside |
 | Click into a program | use it; click empty space to stop |
+| Click a tab | Firefox inside goes to it |
+| /, Alt+Space | search windows, tabs and programs |
+| Alt+Tab | switch between programs inside |
 | Space, + / - | pause, speed up / slow down time |
 | S, O, R | drop everything, put everything in orbit, reset |
 | C | capture again: fresh pictures of all windows and tabs |

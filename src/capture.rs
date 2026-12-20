@@ -45,6 +45,33 @@ pub struct Tab {
     pub domain: String,
     pub pinned: bool,
     pub last_accessed: i64,
+    /// Where it is in Firefox, for tabs read from the session file.
+    pub place: Option<TabPlace>,
+}
+
+/// Where a tab is in Firefox, as its session file tells.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabPlace {
+    /// The profile folder of the Firefox it is in.
+    pub profile: PathBuf,
+    /// Its window (in the file's order), and the title of the tab that
+    /// window shows (its window's title starts with it).
+    pub window: usize,
+    pub window_shows: String,
+    /// Its place among what the tab strip's keyboard focus moves through:
+    /// tabs, and tab groups' labels. None in a collapsed group.
+    pub item: Option<usize>,
+    /// Its place among the tabs shown in the strip (what Alt+1..8 count),
+    /// and how many there are.
+    pub tab: Option<usize>,
+    pub tabs: usize,
+    /// The titles of the tabs just before and after it there (None for a
+    /// group's label, or nothing): to tell where Firefox went if its tabs
+    /// changed since it saved them.
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// It is the tab its window shows.
+    pub selected: bool,
 }
 
 #[cfg(not(windows))]
@@ -465,7 +492,18 @@ pub fn domain_of(url: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
-fn parse_session(bytes: &[u8]) -> Result<Vec<Tab>, String> {
+/// A tab's title and address as its session entry has them.
+fn tab_shows(tab: &Value) -> Option<(String, String)> {
+    let entries = tab["entries"].as_array().filter(|e| !e.is_empty())?;
+    let index = tab["index"].as_u64().unwrap_or(entries.len() as u64).max(1) as usize;
+    let e = &entries[(index - 1).min(entries.len() - 1)];
+    let url = e["url"].as_str().unwrap_or("");
+    let title = e["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(url);
+    Some((title.to_string(), url.to_string()))
+}
+
+/// The tabs in a session file of the Firefox profile `profile`.
+fn parse_session(bytes: &[u8], profile: &std::path::Path) -> Result<Vec<Tab>, String> {
     if bytes.len() < 12 || &bytes[..8] != b"mozLz40\0" {
         return Err("not a Firefox session file".into());
     }
@@ -473,25 +511,65 @@ fn parse_session(bytes: &[u8]) -> Result<Vec<Tab>, String> {
     let json = lz4_flex::block::decompress(&bytes[12..], size).map_err(|e| format!("session file: {e}"))?;
     let v: Value = serde_json::from_slice(&json).map_err(|e| format!("session file: {e}"))?;
     let mut tabs = Vec::new();
-    for win in v["windows"].as_array().into_iter().flatten() {
-        for tab in win["tabs"].as_array().into_iter().flatten() {
+    for (w, win) in v["windows"].as_array().into_iter().flatten().enumerate() {
+        let all = win["tabs"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let selected = win["selected"].as_u64().unwrap_or(1).max(1) as usize - 1;
+        let window_shows = all.get(selected).and_then(tab_shows).map(|s| s.0).unwrap_or_default();
+        let collapsed: std::collections::HashSet<&str> = win["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| g["collapsed"].as_bool() == Some(true))
+            .filter_map(|g| g["id"].as_str())
+            .collect();
+        // The tab strip's keyboard focus moves through pinned tabs, then the
+        // others, a group's label before its tabs (of a collapsed group, only
+        // the one its window shows): the title of each, None for a label.
+        let mut items: Vec<Option<String>> = Vec::new();
+        let mut groups_seen = std::collections::HashSet::new();
+        let mut placed = Vec::new();
+        for (i, tab) in all.iter().enumerate() {
             if tab["hidden"].as_bool() == Some(true) {
                 continue;
             }
-            let Some(entries) = tab["entries"].as_array() else { continue };
-            if entries.is_empty() {
-                continue;
+            let pinned = tab["pinned"].as_bool().unwrap_or(false);
+            let group = tab["groupId"].as_str().filter(|_| !pinned);
+            if let Some(g) = group
+                && groups_seen.insert(g)
+            {
+                items.push(None);
             }
-            let index = tab["index"].as_u64().unwrap_or(entries.len() as u64).max(1) as usize;
-            let e = &entries[(index - 1).min(entries.len() - 1)];
-            let url = e["url"].as_str().unwrap_or("");
-            let title = e["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or(url);
+            let shows = tab_shows(tab);
+            let focusable = !group.is_some_and(|g| collapsed.contains(g)) || i == selected;
+            let item = focusable.then_some(items.len());
+            if focusable {
+                items.push(Some(shows.as_ref().map(|s| s.0.clone()).unwrap_or_default()));
+            }
+            if let Some(shows) = shows {
+                placed.push((i, tab, item, shows, pinned));
+            }
+        }
+        let shown = items.iter().filter(|i| i.is_some()).count();
+        for (i, tab, item, (title, url), pinned) in placed {
+            let near = |d: isize| item.and_then(|k| items.get(k.checked_add_signed(d)?).cloned().flatten());
+            let place = TabPlace {
+                profile: profile.to_path_buf(),
+                window: w,
+                window_shows: window_shows.clone(),
+                item,
+                tab: item.map(|k| items[..k].iter().filter(|i| i.is_some()).count()),
+                tabs: shown,
+                before: near(-1),
+                after: near(1),
+                selected: i == selected,
+            };
             tabs.push(Tab {
                 id: None,
-                title: title.to_string(),
-                domain: domain_of(url),
-                pinned: tab["pinned"].as_bool().unwrap_or(false),
+                title,
+                domain: domain_of(&url),
+                pinned,
                 last_accessed: tab["lastAccessed"].as_i64().unwrap_or(0),
+                place: Some(place),
             });
         }
     }
@@ -514,7 +592,12 @@ pub fn firefox_tabs_all() -> Result<Vec<Tab>, String> {
     }
     let mut last_err = String::new();
     for (_, path) in files {
-        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| parse_session(&b)) {
+        // A profile's sessionstore.jsonlz4, or its sessionstore-backups/recovery.jsonlz4.
+        let mut profile = path.parent().unwrap_or(&path);
+        if profile.ends_with("sessionstore-backups") {
+            profile = profile.parent().unwrap_or(profile);
+        }
+        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| parse_session(&b, profile)) {
             Ok(mut tabs) => {
                 tabs.sort_by(|a, b| b.last_accessed.cmp(&a.last_accessed));
                 return Ok(tabs);
@@ -595,5 +678,70 @@ mod tests {
             start.elapsed() < Duration::from_secs(3)
         });
         println!("ended: {r:?}");
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tab(title: &str, extra: Value) -> Value {
+        let mut t = json!({"entries": [{"url": format!("https://{title}.example/"), "title": title}], "index": 1, "lastAccessed": 1});
+        for (k, v) in extra.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        t
+    }
+
+    /// Tabs read from a session file know where they are in Firefox's tab
+    /// strip: pinned ones first, a group's label before its tabs, hidden
+    /// ones and those of a collapsed group left out (but the one shown).
+    #[test]
+    fn tabs_know_their_place_in_the_tab_strip() {
+        let v = json!({"windows": [
+            {"selected": 8, "tabs": [
+                tab("pinned", json!({"pinned": true})),
+                tab("one", json!({})),
+                tab("hidden", json!({"hidden": true})),
+                tab("g1", json!({"groupId": "a"})),
+                tab("g2", json!({"groupId": "a"})),
+                tab("c1", json!({"groupId": "b"})),
+                tab("two", json!({})),
+                tab("c2", json!({"groupId": "c"})),
+                tab("c3", json!({"groupId": "c"})),
+            ], "groups": [{"id": "a", "collapsed": false}, {"id": "b", "collapsed": true}, {"id": "c", "collapsed": true}]},
+            {"selected": 1, "tabs": [tab("other", json!({}))]}
+        ]});
+        let json = serde_json::to_vec(&v).unwrap();
+        let mut bytes = b"mozLz40\0".to_vec();
+        bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&lz4_flex::block::compress(&json));
+        let profile = std::path::Path::new("/profiles/x.default");
+        let tabs = parse_session(&bytes, profile).unwrap();
+        let place = |title: &str| tabs.iter().find(|t| t.title == title).unwrap().place.clone().unwrap();
+        let s = |t: &str| Some(t.to_string());
+        // pinned, one, [a], g1, g2, [b], two, [c], c2
+        let want = [
+            ("pinned", Some(0), None, s("one")),
+            ("one", Some(1), s("pinned"), None),
+            ("g1", Some(3), None, s("g2")),
+            ("g2", Some(4), s("g1"), None),
+            ("c1", None, None, None),
+            ("two", Some(6), None, None),
+            ("c2", Some(8), None, None),
+            ("c3", None, None, None),
+        ];
+        let shown = ["pinned", "one", "g1", "g2", "two", "c2"];
+        for (title, item, before, after) in want {
+            let p = place(title);
+            assert_eq!((p.item, p.before, p.after), (item, before, after), "{title}");
+            assert_eq!((p.tab, p.tabs), (shown.iter().position(|&s| s == title), 6), "{title}");
+            assert_eq!((p.window, p.window_shows.as_str(), p.profile.as_path()), (0, "c2", profile), "{title}");
+            assert_eq!(p.selected, title == "c2", "{title}");
+        }
+        assert!(tabs.iter().all(|t| t.title != "hidden"));
+        let other = place("other");
+        assert_eq!((other.window, other.item, other.selected), (1, Some(0), true));
     }
 }

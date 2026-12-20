@@ -593,6 +593,15 @@ impl Live {
         self.tx.clone()
     }
 
+    /// Where the tab a panel shows is in Firefox (as its session file
+    /// tells), and its title.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn tab_place(&self, source: Source) -> Option<(capture::TabPlace, String)> {
+        let tabs = self.session.as_ref()?;
+        let i = tab_sources(tabs).iter().position(|&s| s == source)?;
+        Some((tabs[i].place.clone()?, tabs[i].title.clone()))
+    }
+
     /// Captures everything again (C). False if a capture is under way.
     pub fn capture_again(&mut self) -> bool {
         if self.loading {
@@ -1034,7 +1043,7 @@ mod tests {
     }
 
     fn tab(title: &str, domain: &str, id: Option<u64>) -> Tab {
-        Tab { id, title: title.into(), domain: domain.into(), pinned: false, last_accessed: 0 }
+        Tab { id, title: title.into(), domain: domain.into(), pinned: false, last_accessed: 0, place: None }
     }
 
     #[test]
@@ -1071,15 +1080,42 @@ mod tests {
 /// environment, so run them one at a time (`--test-threads=1`).
 #[cfg(test)]
 fn isolate_bridge() -> std::path::PathBuf {
+    OUTSIDE.get_or_init(|| BRIDGE_VARS.map(std::env::var_os));
     let rt = std::env::temp_dir().join(format!("blackhole-test-{}", std::process::id()));
     std::fs::create_dir_all(&rt).unwrap();
     // SAFETY: these tests run one at a time; nothing else reads the
     // environment meanwhile.
     unsafe {
-        std::env::set_var("XDG_RUNTIME_DIR", &rt);
-        std::env::set_var("LOCALAPPDATA", &rt);
+        for key in BRIDGE_VARS {
+            std::env::set_var(key, &rt);
+        }
     }
     rt
+}
+
+#[cfg(test)]
+const BRIDGE_VARS: [&str; 2] = ["XDG_RUNTIME_DIR", "LOCALAPPDATA"];
+
+/// The environment before `isolate_bridge`.
+#[cfg(test)]
+static OUTSIDE: std::sync::OnceLock<[Option<std::ffi::OsString>; 2]> = std::sync::OnceLock::new();
+
+/// Undoes `isolate_bridge`: its folder goes, and the environment is as it
+/// was, for the tests after (a compositor needs a runtime folder that is
+/// there).
+#[cfg(test)]
+fn end_isolation(rt: std::path::PathBuf) {
+    let _ = std::fs::remove_dir_all(rt);
+    let Some(old) = OUTSIDE.get() else { return };
+    for (key, value) in BRIDGE_VARS.iter().zip(old) {
+        // SAFETY: as in isolate_bridge.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }
 
 /// Runs the live machinery without a window for a few seconds, with the real
@@ -1123,7 +1159,7 @@ fn live_tabs_headless() {
         println!("  {:?} {:?}", p.source, scene::short(&p.title, 50));
     }
     assert!(live.pending.is_empty());
-    let _ = std::fs::remove_dir_all(rt);
+    end_isolation(rt);
 }
 
 /// Feeds made-up tab lists through the live machinery (no window, no
@@ -1195,7 +1231,7 @@ fn live_follows_tab_changes() {
     println!("after the extension left: {got:?}");
     assert!(got.iter().all(|s| matches!(s, Source::Session(_))));
     assert_eq!(got.len(), n);
-    let _ = std::fs::remove_dir_all(rt);
+    end_isolation(rt);
 }
 
 /// The whole chain without a window: the app's side of the Firefox bridge
@@ -1274,5 +1310,5 @@ fn firefox_bridge_end_to_end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     println!("the app noticed Firefox leave");
-    let _ = std::fs::remove_dir_all(&rt);
+    end_isolation(rt);
 }

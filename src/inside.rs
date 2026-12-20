@@ -47,6 +47,10 @@ pub enum ToInside {
     Key { code: u32, pressed: bool },
     /// The window that has the keyboard; None: the black hole itself.
     Focus(Option<u32>),
+    /// Asks window `app` to close, as its close button would (the tests
+    /// close their desktop's windows with it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Close(u32),
     /// The app has drawn a frame: time for the programs to draw again
     /// (those in `hidden`, fallen into the hole, only now and then).
     Frame { hidden: Vec<u32> },
@@ -77,6 +81,8 @@ pub struct Inside {
     events: mpsc::Receiver<FromInside>,
     pictures: Arc<Mutex<HashMap<u32, Picture>>>,
     socket: String,
+    /// The X11 display inside (N of :N), if xwayland-satellite can serve one.
+    x11: Option<u32>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -121,9 +127,15 @@ impl Inside {
         self.pictures.lock().map(|mut m| m.drain().collect()).unwrap_or_default()
     }
 
+    /// The X11 display inside, as DISPLAY gives it (":N").
+    pub fn x11_display(&self) -> Option<String> {
+        self.x11.map(|n| format!(":{n}"))
+    }
+
     /// A command for a program to run inside. Toolkits that could choose are
-    /// told to use Wayland, and there is no X server to fall back on, so the
-    /// program and what it starts stay inside.
+    /// told to use Wayland; programs that know only X11 get the display
+    /// inside, never the desktop's, so the program and what it starts stay
+    /// inside.
     pub fn command(&self, program: &str) -> Command {
         let mut cmd = Command::new(program);
         cmd.env("WAYLAND_DISPLAY", &self.socket)
@@ -132,13 +144,18 @@ impl Inside {
             .env_remove("WAYLAND_SOCKET")
             .env_remove("XDG_ACTIVATION_TOKEN")
             .env_remove("DESKTOP_STARTUP_ID")
-            .env_remove("DISPLAY")
             .env("GDK_BACKEND", "wayland")
-            .env("QT_QPA_PLATFORM", "wayland")
-            .env("SDL_VIDEODRIVER", "wayland")
             .env("MOZ_ENABLE_WAYLAND", "1")
             .env("ELECTRON_OZONE_PLATFORM_HINT", "wayland")
+            // Java's windows are blank under xwayland-satellite without it.
+            .env("_JAVA_AWT_WM_NONREPARENTING", "1")
             .stdin(Stdio::null());
+        match self.x11_display() {
+            // Qt uses Wayland where it has it, else X11; SDL chooses for itself
+            // (SDL 2 takes X11, as its Wayland support varies with the game).
+            Some(display) => cmd.env("DISPLAY", display).env("QT_QPA_PLATFORM", "wayland;xcb"),
+            None => cmd.env_remove("DISPLAY").env("QT_QPA_PLATFORM", "wayland").env("SDL_VIDEODRIVER", "wayland"),
+        };
         // Its own process group: a Ctrl+C for the black hole is not for it.
         #[cfg(unix)]
         {
@@ -349,8 +366,11 @@ fn blit(
     src: &[u8],
     (width, height, stride, offset): (i32, i32, i32, i32),
     alpha: bool,
+    // Red first in memory (else blue first, as in ARGB8888).
+    red_first: bool,
     scale: i32,
 ) {
+    let (r, b) = if red_first { (0, 2) } else { (2, 0) };
     let (bw, bh) = (width.max(0) as usize, height.max(0) as usize);
     let (sw, sh) = (size.0.max(0) as usize, size.1.max(0) as usize);
     let (stride, offset) = (stride.max(0) as usize, offset.max(0) as usize);
@@ -364,6 +384,9 @@ fn blit(
     let cols: Vec<usize> = (0..sw).map(|x| pick(src_rect.0, src_rect.2, sw, x, bw)).collect();
     let x0 = (-at.0).max(0) as usize;
     let x1 = sw.min((dw as i64 - at.0 as i64).max(0) as usize);
+    // One buffer pixel per picture pixel (no scaling), as is usual: rows are
+    // copied whole.
+    let unscaled = x0 < x1 && cols.windows(2).all(|c| c[1] == c[0] + 1);
     for y in 0..sh {
         let ty = at.1 as i64 + y as i64;
         if ty < 0 || ty >= dh as i64 {
@@ -371,20 +394,56 @@ fn blit(
         }
         let row = offset + pick(src_rect.1, src_rect.3, sh, y, bh) * stride;
         let out_row = ty as usize * dw;
+        if unscaled {
+            let o = (out_row + (at.0 as i64 + x0 as i64) as usize) * 4;
+            let i = row + cols[x0] * 4;
+            let n = (x1 - x0).min(src.len().saturating_sub(i) / 4);
+            let (Some(d), Some(p)) = (dst.get_mut(o..o + n * 4), src.get(i..i + n * 4)) else { continue };
+            if red_first {
+                copy_row::<0, 2>(d, p, alpha);
+            } else {
+                copy_row::<2, 0>(d, p, alpha);
+            }
+            continue;
+        }
         for x in x0..x1 {
             let i = row + cols[x] * 4;
             let Some(p) = src.get(i..i + 4) else { break };
             let o = (out_row + (at.0 as i64 + x as i64) as usize) * 4;
             let a = if alpha { p[3] } else { 255 };
             if a == 255 {
-                dst[o] = p[2];
+                dst[o] = p[r];
                 dst[o + 1] = p[1];
-                dst[o + 2] = p[0];
+                dst[o + 2] = p[b];
                 dst[o + 3] = 255;
             } else if a > 0 {
                 let k = 255 - a as u32;
-                for (c, s) in [(0, p[2]), (1, p[1]), (2, p[0])] {
+                for (c, s) in [(0, p[r]), (1, p[1]), (2, p[b])] {
                     dst[o + c] = (s as u32 + (dst[o + c] as u32 * k + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Copies a row of 8-bit pixels with red at R and blue at B into RGBA,
+/// over what is there if `alpha` (premultiplied).
+fn copy_row<const R: usize, const B: usize>(dst: &mut [u8], src: &[u8], alpha: bool) {
+    let pairs = dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0);
+    if !alpha {
+        for (d, p) in pairs {
+            *d = [p[R], p[1], p[B], 255];
+        }
+        return;
+    }
+    for (d, p) in pairs {
+        match p[3] {
+            255 => *d = [p[R], p[1], p[B], 255],
+            0 => {}
+            a => {
+                let k = 255 - a as u32;
+                for (c, s) in [(0, p[R]), (1, p[1]), (2, p[B])] {
+                    d[c] = (s as u32 + (d[c] as u32 * k + 127) / 255).min(255) as u8;
                 }
             }
         }
@@ -419,7 +478,10 @@ mod imp {
     };
     use smithay::input::{Seat, SeatHandler, SeatState};
     use smithay::output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel};
-    use smithay::reexports::calloop::{self, EventLoop, Interest, LoopSignal, Mode, PostAction, generic::Generic};
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    use smithay::reexports::calloop::{
+        self, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken, generic::Generic,
+    };
     use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State as ToplevelState;
     use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
@@ -428,10 +490,15 @@ mod imp {
     };
     use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Resource};
     use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Transform};
+    use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufMappingMode, DmabufSyncFlags};
+    use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
     use smithay::wayland::buffer::BufferHandler;
     use smithay::wayland::compositor::{
-        CompositorClientState, CompositorHandler, CompositorState, TraversalAction, get_parent, is_sync_subsurface,
-        with_states, with_surface_tree_upward,
+        BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
+        add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states, with_surface_tree_upward,
+    };
+    use smithay::wayland::dmabuf::{
+        DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf,
     };
     use smithay::wayland::cursor_shape::CursorShapeManagerState;
     use smithay::wayland::output::{OutputHandler, OutputManagerState};
@@ -448,9 +515,10 @@ mod imp {
     use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
     use smithay::wayland::socket::ListeningSocketSource;
     use smithay::wayland::tablet_manager::TabletSeatHandler;
+    use smithay::wayland::viewporter::ViewporterState;
     use smithay::{
-        delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_output, delegate_seat, delegate_shm,
-        delegate_xdg_decoration, delegate_xdg_shell,
+        delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf, delegate_output, delegate_seat,
+        delegate_shm, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     };
     use std::borrow::Cow;
     use std::time::{Duration, Instant};
@@ -469,7 +537,7 @@ mod imp {
                 }
             })
             .map_err(|e| format!("could not start the compositor: {e}"))?;
-        let socket = ready_rx
+        let (socket, x11) = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "the compositor did not start".to_string())??;
         Ok(Inside {
@@ -479,6 +547,7 @@ mod imp {
             events,
             pictures,
             socket,
+            x11,
             thread: Some(thread),
         })
     }
@@ -488,9 +557,9 @@ mod imp {
         events: mpsc::Sender<FromInside>,
         pictures: Arc<Mutex<HashMap<u32, Picture>>>,
         fonts: Arc<Fonts>,
-        ready: &mpsc::Sender<Result<String, String>>,
+        ready: &mpsc::Sender<Result<(String, Option<u32>), String>>,
     ) -> Result<(), String> {
-        let mut event_loop: EventLoop<State> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
+        let mut event_loop: EventLoop<'static, State> = EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
         let display: Display<State> = Display::new().map_err(|e| format!("Wayland display: {e}"))?;
         let dh = display.handle();
         let socket = (1..=32)
@@ -517,8 +586,41 @@ mod imp {
             calloop::channel::Event::Closed => state.signal.stop(),
         })
         .map_err(|e| format!("channel: {}", e.error))?;
-        let mut state = State::new(dh, event_loop.get_signal(), events, pictures, fonts)?;
-        let _ = ready.send(Ok(name));
+        let mut state = State::new(dh, event_loop.get_signal(), event_loop.handle(), events, pictures, fonts)?;
+        state.socket_name = name.clone();
+        // Programs that know only X11: a display of their own, served when
+        // the first of them connects.
+        let x11 = crate::x11::XDisplay::claim()
+            .inspect_err(|e| {
+                if crate::debug() {
+                    eprintln!("[debug] inside: no X11 display: {e}");
+                }
+            })
+            .ok();
+        let x11_number = x11.as_ref().map(|x| x.number);
+        if let Some(x) = &x11 {
+            for socket in x.watch() {
+                let token = lh
+                    .insert_source(Generic::new(socket, Interest::READ, Mode::Level), |_, _, state| {
+                        state.serve_x11();
+                        Ok(PostAction::Disable)
+                    })
+                    .map_err(|e| format!("X11 socket: {}", e.error))?;
+                state.x11_watches.push(token);
+            }
+            // Should satellite end, the next X11 program starts it again.
+            lh.insert_source(Timer::from_duration(Duration::from_secs(2)), |_, _, state| {
+                if state.x11.as_mut().is_some_and(|x| x.take_ended()) {
+                    for token in &state.x11_watches {
+                        let _ = state.handle.enable(token);
+                    }
+                }
+                TimeoutAction::ToDuration(Duration::from_secs(2))
+            })
+            .map_err(|e| format!("timer: {}", e.error))?;
+        }
+        state.x11 = x11;
+        let _ = ready.send(Ok((name, x11_number)));
         event_loop
             .run(None, &mut state, |state| {
                 let _ = state.dh.flush_clients();
@@ -666,8 +768,9 @@ mod imp {
             }
             let mut rgba = Vec::with_capacity(w * (h + bar) * 4);
             rgba.extend_from_slice(&self.bar.as_ref()?.1);
-            for _ in 0..w * h {
-                rgba.extend_from_slice(&BACKDROP);
+            let backdrop: Vec<u8> = BACKDROP.iter().copied().cycle().take(w * 4).collect();
+            for _ in 0..h {
+                rgba.extend_from_slice(&backdrop);
             }
             let content = &mut rgba[w * bar * 4..];
             draw_tree(content, (w, h), &surface, (-geo.loc.x, -geo.loc.y));
@@ -703,6 +806,10 @@ mod imp {
                 let at = (x + view.offset.x, y + view.offset.y);
                 let scale = data.buffer_scale();
                 let rect = (view.src.loc.x, view.src.loc.y, view.src.size.w, view.src.size.h);
+                if let Ok(dmabuf) = get_dmabuf(buffer) {
+                    draw_dmabuf(dst, size, at, (view.dst.w, view.dst.h), rect, dmabuf, scale);
+                    return;
+                }
                 let _ = with_buffer_contents(buffer, |ptr, len, info| {
                     let alpha = match info.format {
                         wl_shm::Format::Argb8888 => true,
@@ -721,12 +828,72 @@ mod imp {
                         src,
                         (info.width, info.height, info.stride, info.offset),
                         alpha,
+                        false,
                         scale,
                     );
                 });
             },
             |_, _, _| true,
         );
+    }
+
+    /// GPU buffers taken in so far, and how long the latest window picture
+    /// took to make (µs): for tests and the stats.
+    pub static GPU_BUFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    pub static PICTURE_MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// What programs inside may draw with the GPU into: buffers in main
+    /// memory, row by row (linear), in the usual 8-bit formats, which the
+    /// black hole reads as it reads those drawn by the CPU. Offered on the
+    /// GPU's render node, if there is one.
+    const GPU_FORMATS: [Fourcc; 4] = [Fourcc::Argb8888, Fourcc::Xrgb8888, Fourcc::Abgr8888, Fourcc::Xbgr8888];
+
+    fn gpu_buffers(dh: &DisplayHandle, state: &mut DmabufState) -> Option<DmabufGlobal> {
+        use std::os::unix::fs::MetadataExt;
+        if std::env::var_os("BLACKHOLE_NO_GPU_BUFFERS").is_some() {
+            return None;
+        }
+        let mut nodes: Vec<std::path::PathBuf> = std::fs::read_dir("/dev/dri")
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD")))
+            .collect();
+        nodes.sort();
+        let device = std::fs::metadata(nodes.first()?).ok()?.rdev();
+        let formats = GPU_FORMATS.iter().map(|&code| Format { code, modifier: Modifier::Linear });
+        let feedback = DmabufFeedbackBuilder::new(device, formats).build().ok()?;
+        Some(state.create_global_with_default_feedback::<State>(dh, &feedback))
+    }
+
+    /// Draws a buffer drawn by the GPU (see GPU_FORMATS), as `blit` does.
+    fn draw_dmabuf(
+        dst: &mut [u8],
+        size: (usize, usize),
+        at: (i32, i32),
+        dst_size: (i32, i32),
+        rect: (f64, f64, f64, f64),
+        dmabuf: &Dmabuf,
+        scale: i32,
+    ) {
+        let (alpha, red_first) = match dmabuf.format().code {
+            Fourcc::Argb8888 => (true, false),
+            Fourcc::Xrgb8888 => (false, false),
+            Fourcc::Abgr8888 => (true, true),
+            Fourcc::Xbgr8888 => (false, true),
+            _ => return,
+        };
+        let Some(stride) = dmabuf.strides().next() else { return };
+        let Ok(map) = dmabuf.map_plane(0, DmabufMappingMode::READ) else { return };
+        // (Waits for the GPU to be done with it, which it should be: the
+        // commit waited for that.)
+        let _ = dmabuf.sync_plane(0, DmabufSyncFlags::START | DmabufSyncFlags::READ);
+        // SAFETY: mapped for this long while `map` lives; the program may
+        // write to it meanwhile, which only spoils the picture.
+        let src = unsafe { std::slice::from_raw_parts(map.ptr() as *const u8, map.length()) };
+        let (w, h) = (dmabuf.width() as i32, dmabuf.height() as i32);
+        blit(dst, size, at, dst_size, rect, src, (w, h, stride as i32, 0), alpha, red_first, scale);
+        let _ = dmabuf.sync_plane(0, DmabufSyncFlags::END | DmabufSyncFlags::READ);
     }
 
     /// Marks surfaces that have been told they are on the output.
@@ -739,10 +906,23 @@ mod imp {
         xdg: XdgShellState,
         _decorations: XdgDecorationState,
         shm: ShmState,
+        /// Buffers drawn by the GPU (dmabuf), when there is one to draw with.
+        dmabuf: DmabufState,
+        _dmabuf_global: Option<DmabufGlobal>,
+        handle: LoopHandle<'static, State>,
         _outputs: OutputManagerState,
         seat_state: SeatState<State>,
         data_device: DataDeviceState,
         _cursor_shape: CursorShapeManagerState,
+        /// Buffers shown cropped or scaled (GTK, mpv; xwayland-satellite
+        /// needs it).
+        _viewporter: ViewporterState,
+        /// The X11 display for programs that know no Wayland, and the
+        /// watches on its sockets (off while xwayland-satellite serves it).
+        x11: Option<crate::x11::XDisplay>,
+        x11_watches: Vec<RegistrationToken>,
+        /// This compositor's WAYLAND_DISPLAY.
+        socket_name: String,
         seat: Seat<State>,
         keyboard: KeyboardHandle<State>,
         pointer: PointerHandle<State>,
@@ -765,6 +945,7 @@ mod imp {
         fn new(
             dh: DisplayHandle,
             signal: LoopSignal,
+            handle: LoopHandle<'static, State>,
             events: mpsc::Sender<FromInside>,
             pictures: Arc<Mutex<HashMap<u32, Picture>>>,
             fonts: Arc<Fonts>,
@@ -773,9 +954,12 @@ mod imp {
             let xdg = XdgShellState::new::<State>(&dh);
             let decorations = XdgDecorationState::new::<State>(&dh);
             let shm = ShmState::new::<State>(&dh, vec![]);
+            let mut dmabuf = DmabufState::new();
+            let dmabuf_global = gpu_buffers(&dh, &mut dmabuf);
             let outputs = OutputManagerState::new_with_xdg_output::<State>(&dh);
             let data_device = DataDeviceState::new::<State>(&dh);
             let cursor_shape = CursorShapeManagerState::new::<State>(&dh);
+            let viewporter = ViewporterState::new::<State>(&dh);
             let mut seat_state = SeatState::new();
             let mut seat = seat_state.new_wl_seat(&dh, "blackhole");
             let k = keyboard_setup(&niri_config());
@@ -817,10 +1001,17 @@ mod imp {
                 xdg,
                 _decorations: decorations,
                 shm,
+                dmabuf,
+                _dmabuf_global: dmabuf_global,
+                handle,
                 _outputs: outputs,
                 seat_state,
                 data_device,
                 _cursor_shape: cursor_shape,
+                _viewporter: viewporter,
+                x11: None,
+                x11_watches: Vec::new(),
+                socket_name: String::new(),
                 seat,
                 keyboard,
                 pointer,
@@ -908,6 +1099,11 @@ mod imp {
                     );
                 }
                 ToInside::Focus(app) => self.set_focus(app),
+                ToInside::Close(app) => {
+                    if let Some(t) = self.apps.iter().find(|a| a.id == app).and_then(|a| a.window.toplevel()) {
+                        t.send_close();
+                    }
+                }
                 ToInside::Frame { hidden } => {
                     self.hidden = hidden;
                     self.draw();
@@ -982,12 +1178,23 @@ mod imp {
 
         /// Takes pictures of the windows that have changed, and lets the
         /// programs draw again.
+        /// An X11 program has connected: xwayland-satellite serves the
+        /// display from now on.
+        fn serve_x11(&mut self) {
+            let name = self.socket_name.clone();
+            if let Some(Err(e)) = self.x11.as_mut().map(|x| x.start(&name)) {
+                eprintln!("blackhole: {e}");
+            }
+        }
+
         fn draw(&mut self) {
             let mut ready = Vec::new();
             for a in &mut self.apps {
                 if a.mapped && a.dirty {
                     a.dirty = false;
+                    let t0 = Instant::now();
                     if let Some(p) = a.picture(&self.fonts, self.focus == Some(a.id)) {
+                        PICTURE_MICROS.store(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
                         ready.push((a.id, p));
                     }
                 }
@@ -1161,6 +1368,29 @@ mod imp {
             &client.get_data::<ClientState>().expect("our clients have our data").compositor_state
         }
 
+        /// A commit with a buffer the GPU draws into waits until it is done.
+        fn new_surface(&mut self, surface: &WlSurface) {
+            add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+                let dmabuf = with_states(surface, |states| {
+                    match states.cached_state.get::<SurfaceAttributes>().pending().buffer.as_ref() {
+                        Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).ok().cloned(),
+                        _ => None,
+                    }
+                });
+                let Some(dmabuf) = dmabuf else { return };
+                let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) else { return };
+                let Some(client) = surface.client() else { return };
+                let ready = state.handle.insert_source(source, move |_, _, state| {
+                    let dh = state.dh.clone();
+                    state.client_compositor_state(&client).blocker_cleared(state, &dh);
+                    Ok(())
+                });
+                if ready.is_ok() {
+                    add_blocker(surface, blocker);
+                }
+            });
+        }
+
         fn commit(&mut self, surface: &WlSurface) {
             on_commit_buffer_handler::<Self>(surface);
             if !is_sync_subsurface(surface) {
@@ -1194,6 +1424,28 @@ mod imp {
     impl ShmHandler for State {
         fn shm_state(&self) -> &ShmState {
             &self.shm
+        }
+    }
+
+    impl DmabufHandler for State {
+        fn dmabuf_state(&mut self) -> &mut DmabufState {
+            &mut self.dmabuf
+        }
+
+        /// Takes buffers it can read: one plane, linear, in a format offered,
+        /// and one that maps.
+        fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+            let format = dmabuf.format();
+            let fits = dmabuf.num_planes() == 1
+                && format.modifier == Modifier::Linear
+                && GPU_FORMATS.contains(&format.code)
+                && dmabuf.map_plane(0, DmabufMappingMode::READ).is_ok();
+            if fits {
+                GPU_BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _ = notifier.successful::<State>();
+            } else {
+                notifier.failed();
+            }
         }
     }
 
@@ -1358,6 +1610,8 @@ mod imp {
 
     delegate_compositor!(State);
     delegate_shm!(State);
+    delegate_dmabuf!(State);
+    delegate_viewporter!(State);
     delegate_seat!(State);
     delegate_data_device!(State);
     delegate_output!(State);
@@ -1366,7 +1620,7 @@ mod imp {
     delegate_cursor_shape!(State);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
 
@@ -1411,7 +1665,7 @@ pub(crate) mod tests {
         let src = buffer([[1, 2, 3, 9], [4, 5, 6, 9], [7, 8, 9, 9], [10, 11, 12, 9]]);
         let mut dst = vec![0u8; 3 * 3 * 4];
         // XRGB, one pixel off the left edge: its right column lands at x 0.
-        blit(&mut dst, (3, 3), (-1, 1), (2, 2), (0.0, 0.0, 2.0, 2.0), &src, (2, 2, 8, 0), false, 1);
+        blit(&mut dst, (3, 3), (-1, 1), (2, 2), (0.0, 0.0, 2.0, 2.0), &src, (2, 2, 8, 0), false, false, 1);
         let at = |x: usize, y: usize| &dst[(y * 3 + x) * 4..(y * 3 + x) * 4 + 4];
         assert_eq!(at(0, 1), &[6, 5, 4, 255]);
         assert_eq!(at(0, 2), &[12, 11, 10, 255]);
@@ -1419,12 +1673,31 @@ pub(crate) mod tests {
         assert_eq!(at(0, 0), &[0, 0, 0, 0]);
     }
 
+    /// Buffers with red first in memory (ABGR8888, from the GPU) come out
+    /// the same as those with blue first, scaled or not.
+    #[test]
+    fn red_first_buffers_keep_their_colours() {
+        let bgra = [10u8, 20, 30, 255, 40, 50, 60, 255];
+        let rgba = [30u8, 20, 10, 255, 60, 50, 40, 255];
+        for scale in [1, 2] {
+            let (w, stride) = (2 * scale, 8 * scale);
+            let rows = |px: &[u8]| -> Vec<u8> { px.chunks(4).flat_map(|p| std::iter::repeat_n(p, scale as usize)).flatten().copied().collect::<Vec<u8>>().repeat(scale as usize) };
+            let (a, b) = (rows(&bgra), rows(&rgba));
+            let mut one = vec![0u8; 2 * 4];
+            let mut two = vec![0u8; 2 * 4];
+            blit(&mut one, (2, 1), (0, 0), (2, 1), (0.0, 0.0, 2.0, 1.0), &a, (w, scale, stride, 0), false, false, scale);
+            blit(&mut two, (2, 1), (0, 0), (2, 1), (0.0, 0.0, 2.0, 1.0), &b, (w, scale, stride, 0), false, true, scale);
+            assert_eq!(one, vec![30, 20, 10, 255, 60, 50, 40, 255], "scale {scale}");
+            assert_eq!(one, two, "scale {scale}");
+        }
+    }
+
     #[test]
     fn translucent_pixels_are_blended_over() {
         // Premultiplied half-transparent white over 200 grey; and a clear one.
         let src = buffer([[128, 128, 128, 128], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]);
         let mut dst = vec![200u8; 2 * 2 * 4];
-        blit(&mut dst, (2, 2), (0, 0), (2, 2), (0.0, 0.0, 2.0, 2.0), &src, (2, 2, 8, 0), true, 1);
+        blit(&mut dst, (2, 2), (0, 0), (2, 2), (0.0, 0.0, 2.0, 2.0), &src, (2, 2, 8, 0), true, false, 1);
         assert_eq!(&dst[0..3], &[228, 228, 228]);
         assert_eq!(&dst[4..8], &[200, 200, 200, 200]);
     }
@@ -1435,7 +1708,7 @@ pub(crate) mod tests {
         // buffer pixel at the middle of its 2×2 block: row 1, columns 1, 3.
         let src: Vec<u8> = (0..8u8).flat_map(|i| [i, i, i, 255]).collect();
         let mut dst = vec![0u8; 2 * 4];
-        blit(&mut dst, (2, 1), (0, 0), (2, 1), (0.0, 0.0, 2.0, 1.0), &src, (4, 2, 16, 0), false, 2);
+        blit(&mut dst, (2, 1), (0, 0), (2, 1), (0.0, 0.0, 2.0, 1.0), &src, (4, 2, 16, 0), false, false, 2);
         assert_eq!(dst[0], 5);
         assert_eq!(dst[4], 7);
     }
@@ -1500,6 +1773,153 @@ pub(crate) mod tests {
         println!("saved {}", path.display());
     }
 
+    /// Programs of each kind installed here, started inside one after
+    /// another, each with no network, a home and runtime folder of its own
+    /// and a private session bus (so none reaches the desktop, your files or
+    /// the internet): which open a window, and what it shows. Pick with
+    /// BLACKHOLE_TEST_PROGRAMS="name=command;...":
+    /// cargo test --release -- --ignored --nocapture --test-threads=1 programs_run_inside
+    #[test]
+    #[ignore]
+    fn programs_run_inside() {
+        use std::os::unix::fs::PermissionsExt;
+        const MIX: &str = "calculator=gnome-calculator;text-editor=gnome-text-editor;characters=gnome-characters;\
+            maps=/usr/share/gnome-maps/org.gnome.Maps;thunar=thunar;qt-system-monitor=plasma-systemmonitor;\
+            mpv=mpv --idle=yes --force-window=yes;\
+            vscode=/usr/share/code/code --user-data-dir=$HOME/code --extensions-dir=$HOME/ext --disable-extensions --password-store=basic;\
+            xeyes=xeyes;glxgears=glxgears";
+        let out = std::env::var_os("BLACKHOLE_TEST_OUT").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let list = std::env::var("BLACKHOLE_TEST_PROGRAMS")
+            .ok()
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| MIX.split_whitespace().collect::<Vec<_>>().join(" "));
+        let inside = Inside::start(Arc::new(Fonts::load())).unwrap();
+        let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("a runtime folder"));
+        let mut report = Vec::new();
+        for entry in list.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+            let (name, command) = entry.split_once('=').expect("name=command");
+            let dir = std::env::temp_dir().join(format!("blackhole-program-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for sub in ["home", "cache", "config", "share", "state", "run"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let log = std::fs::File::create(out.join(format!("program-{name}.log"))).unwrap();
+            let mut child = inside
+                .command("unshare")
+                .args(["--user", "--map-current-user", "--net", "--pid", "--fork", "--kill-child", "--"])
+                .args(["dbus-run-session", "--", "sh", "-c", &format!("exec {command}")])
+                .env("WAYLAND_DISPLAY", runtime.join(inside.socket()))
+                .env("XDG_RUNTIME_DIR", dir.join("run"))
+                .env("HOME", dir.join("home"))
+                .env("XDG_CACHE_HOME", dir.join("cache"))
+                .env("XDG_CONFIG_HOME", dir.join("config"))
+                .env("XDG_DATA_HOME", dir.join("share"))
+                .env("XDG_STATE_HOME", dir.join("state"))
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap();
+            let t0 = std::time::Instant::now();
+            let opened = wait_for(&inside, 25.0, || {
+                inside.events().into_iter().find_map(|e| match e {
+                    FromInside::Opened { app, parent: None, app_id, .. } => Some((app, app_id)),
+                    _ => None,
+                })
+            });
+            let result = match opened {
+                None => "NO WINDOW".to_string(),
+                Some((app, app_id)) => {
+                    let after = t0.elapsed().as_secs_f64();
+                    match latest(&inside, app, 4.0) {
+                        None => format!("a window ({app_id}) after {after:.1}s, but NO PICTURE"),
+                        Some(p) => {
+                            save(&p, &out.join(format!("program-{name}.png")));
+                            let content = &p.rgba[p.width as usize * art::TITLE_BAR as usize * 4..];
+                            let colours: std::collections::HashSet<[u8; 3]> =
+                                content.chunks(4).step_by(7).map(|c| [c[0], c[1], c[2]]).collect();
+                            format!("a window ({app_id}) after {after:.1}s, {}x{}, {} colours", p.width, p.height, colours.len())
+                        }
+                    }
+                }
+            };
+            let _ = child.kill();
+            let _ = child.wait();
+            wait_for(&inside, 0.5, || None::<()>);
+            let _ = inside.events();
+            let _ = std::fs::remove_dir_all(&dir);
+            println!("{name}: {result}");
+            report.push(format!("{name}: {result}"));
+        }
+        println!("\n{}", report.join("\n"));
+    }
+
+    /// Programs that draw with the GPU do so inside, into buffers the black
+    /// hole reads (a GL demo, and kitty), and what they draw shows:
+    /// cargo test --release -- --ignored --nocapture --test-threads=1 gpu_programs_run_inside
+    #[test]
+    #[ignore]
+    fn gpu_programs_run_inside() {
+        use std::sync::atomic::Ordering;
+        let out = std::env::var_os("BLACKHOLE_TEST_OUT").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let inside = Inside::start(Arc::new(Fonts::load())).unwrap();
+        for (program, args) in [("es2gears_wayland", vec![]), ("kitty", vec!["--config", "NONE", "sh"])] {
+            let before = super::imp::GPU_BUFFERS.load(Ordering::Relaxed);
+            let mut child = inside
+                .command(program)
+                .args(&args)
+                .env("PS1", "$ ")
+                .env("ENV", "/dev/null")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let id = wait_for(&inside, 20.0, || {
+                inside.events().into_iter().find_map(|e| match e {
+                    FromInside::Opened { app, .. } => Some(app),
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| panic!("{program} opened no window"));
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let mut last = None;
+            let mut times = Vec::new();
+            wait_for(&inside, 3.0, || {
+                for (a, p) in inside.take_pictures() {
+                    if a == id {
+                        times.push(super::imp::PICTURE_MICROS.load(Ordering::Relaxed));
+                        last = Some(p);
+                    }
+                }
+                None::<()>
+            });
+            let gpu = super::imp::GPU_BUFFERS.load(Ordering::Relaxed) - before;
+            // Its processor time so far (all its threads), in clock ticks.
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap_or_default();
+            let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+            let ticks: u64 = fields.get(11..13).map_or(0, |f| f.iter().filter_map(|t| t.parse::<u64>().ok()).sum());
+            println!("{program}: {:.2} s of processor time", ticks as f64 / 100.0);
+            let p = last.unwrap_or_else(|| panic!("{program} showed no picture"));
+            save(&p, &out.join(format!("inside-gpu-{program}.png")));
+            times.sort();
+            let lit = p.rgba.chunks(4).filter(|c| c[0] > 40 || c[1] > 40 || c[2] > 40).count();
+            println!(
+                "{program}: {gpu} GPU buffers, {}x{} picture, {} pictures in 3 s, made in {:?} µs (median), {lit} lit pixels",
+                p.width,
+                p.height,
+                times.len(),
+                times.get(times.len() / 2)
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            if std::env::var_os("BLACKHOLE_NO_GPU_BUFFERS").is_none() {
+                assert!(gpu > 0, "{program} drew with the GPU");
+            }
+            assert!(lit > 1000, "{program}'s picture shows something");
+        }
+    }
+
     /// Runs real terminals inside (nothing shows on the desktop), types a
     /// command in each, and saves what they showed before and after:
     /// cargo test --release -- --ignored --nocapture --test-threads=1 terminals_run_inside
@@ -1510,11 +1930,13 @@ pub(crate) mod tests {
         let out = std::env::var_os("BLACKHOLE_TEST_OUT").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let fonts = Arc::new(Fonts::load());
         let inside = Inside::start(fonts).unwrap();
-        println!("socket {}", inside.socket());
-        for term in ["foot", "kitty"] {
+        println!("socket {}, X11 display {:?}", inside.socket(), inside.x11_display());
+        // xterm knows only X11: it runs on the display inside.
+        let xterm = inside.x11_display().is_some().then_some(("xterm", &["-e", "sh"][..]));
+        for (term, args) in [("foot", &["sh"][..]), ("kitty", &["sh"][..])].into_iter().chain(xterm) {
             let mut child = inside
                 .command(term)
-                .args(["sh"])
+                .args(args)
                 .env("PS1", "$ ")
                 .env("ENV", "/dev/null")
                 .stdout(Stdio::null())
@@ -1571,7 +1993,12 @@ pub(crate) mod tests {
     }
 
     /// The latest picture of window `id` within `secs` (frames keep coming).
-    fn latest(inside: &Inside, id: u32, secs: f64) -> Option<Picture> {
+    /// GPU buffers taken in so far, by any compositor in this process.
+    pub(crate) fn gpu_buffers() -> usize {
+        super::imp::GPU_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn latest(inside: &Inside, id: u32, secs: f64) -> Option<Picture> {
         let mut last = None;
         wait_for(&inside, secs, || {
             for (a, p) in inside.take_pictures() {
@@ -1637,6 +2064,8 @@ pub(crate) mod tests {
         .unwrap_or_else(|| panic!("Firefox did not open a window: {events:?}"));
         println!("Firefox opened after {:.1}s; events {events:?}", t0.elapsed().as_secs_f64());
         let first = latest(&inside, id, 6.0).expect("a picture");
+        let gpu = super::imp::GPU_BUFFERS.load(std::sync::atomic::Ordering::Relaxed);
+        println!("Firefox drew into {gpu} GPU buffers");
         println!("picture {}x{}", first.width, first.height);
         save(&first, &out.join("inside-firefox-1.png"));
 

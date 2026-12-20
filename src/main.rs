@@ -12,16 +12,21 @@ mod art;
 mod assets;
 mod capture;
 mod content;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod inside;
 mod install;
 mod ipc;
 mod render;
 mod scene;
+mod search;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use art::Fonts;
 use glam::{DVec2, DVec3};
 use render::{Globals, Renderer};
-use scene::{Motion, Scene};
+use scene::{Motion, Scene, Source};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +34,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
@@ -373,9 +378,26 @@ struct Hud {
     cinema: bool,
     /// The WAYLAND_DISPLAY of programs inside, for the help.
     inside: Option<String>,
+    /// The search bar, as shown.
+    search: Option<SearchView>,
+    /// Where the search bar and its results were drawn (for clicks).
+    search_box: [f32; 4],
+    search_rows: Vec<[f32; 4]>,
+    /// Alt+Tab's list of windows (title, program), and the chosen one.
+    switcher: Option<(Vec<(String, String)>, usize)>,
 }
 
-const KEYS: [(&str, &str); 18] = [
+/// The search bar as the HUD shows it.
+struct SearchView {
+    query: String,
+    /// Kind, title and details of each result.
+    rows: Vec<(&'static str, String, String)>,
+    selected: usize,
+    /// A question about the chosen result (Enter again to go ahead).
+    note: Option<String>,
+}
+
+const KEYS: [(&str, &str); 21] = [
     ("Drag a window or tab", "move it (it is lensed too)"),
     ("Release while moving", "throw it: orbit or fall in"),
     ("Scroll while dragging", "push it away / pull it closer"),
@@ -383,6 +405,9 @@ const KEYS: [(&str, &str); 18] = [
     ("Scroll", "zoom"),
     ("T  ·  W", "a terminal · Firefox, running inside"),
     ("Click into a program", "use it; click empty space to stop"),
+    ("Click a tab", "Firefox inside goes to it"),
+    ("/  ·  Alt+Space", "search windows, tabs and programs"),
+    ("Alt+Tab", "switch between programs inside"),
     ("Space", "pause time"),
     ("+  /  -", "speed up / slow down time"),
     ("S", "let go of everything (it falls in)"),
@@ -409,6 +434,10 @@ impl Hud {
             quasar: false,
             cinema: false,
             inside: None,
+            search: None,
+            search_box: [0.0; 4],
+            search_rows: Vec::new(),
+            switcher: None,
         }
     }
 
@@ -420,7 +449,11 @@ impl Hud {
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
-        self.toasts.push((msg.into(), Instant::now()));
+        let msg = msg.into();
+        if debug() {
+            eprintln!("[debug] toast: {msg}");
+        }
+        self.toasts.push((msg, Instant::now()));
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -466,7 +499,14 @@ impl Hud {
             art::draw_text(&mut self.img, reg, &self.stats_text, x0 + 14.0 * ui, 39.0 * ui, size, [200, 210, 225, 255]);
         }
 
-        if self.help {
+        self.search_rows.clear();
+        if let Some(view) = &self.search {
+            let (b, rows) = draw_search(&mut self.img, fonts, ui, view);
+            self.search_box = b;
+            self.search_rows = rows;
+        } else if let Some((list, at)) = &self.switcher {
+            draw_switcher(&mut self.img, fonts, ui, list, *at);
+        } else if self.help {
             let pw = (640.0 * ui).min(w - 40.0);
             let row = 31.0 * ui;
             let foot = if self.inside.is_some() { row } else { 0.0 };
@@ -502,7 +542,7 @@ impl Hud {
                 art::draw_text(&mut self.img, reg, &line, x0 + 32.0 * ui, yy + 4.0 * ui, 14.0 * ui, [150, 160, 182, 255]);
             }
         } else if !self.cinema {
-            let hint = "H  help   ·   T  terminal   ·   drag windows and tabs   ·   right-drag  orbit   ·   scroll  zoom";
+            let hint = "H  help   ·   /  search   ·   T  terminal   ·   drag windows and tabs   ·   right-drag  orbit   ·   scroll  zoom";
             let size = 14.0 * ui;
             let tw = art::text_width(reg, hint, size);
             let y1 = h - 18.0 * ui;
@@ -513,6 +553,106 @@ impl Hud {
     }
 }
 
+/// The colour a search result's kind is shown in.
+fn tag_color(tag: &str) -> [u8; 4] {
+    match tag {
+        "Inside" => [255, 196, 120, 255],
+        "Window" => [140, 190, 255, 255],
+        "Tab" => [120, 220, 200, 255],
+        _ => [190, 170, 255, 255],
+    }
+}
+
+/// A box of rows in the middle of the screen, the chosen one lit: the
+/// search bar's results and Alt+Tab's windows. Draws the box, its `head`
+/// space and `foot` line; returns the box and each row's rectangle.
+fn draw_list(
+    img: &mut image::RgbaImage,
+    fonts: &Fonts,
+    ui: f32,
+    head: f32,
+    rows: &[(&str, &str, &str)],
+    selected: Option<usize>,
+    foot: (&str, [u8; 4]),
+) -> ([f32; 4], Vec<[f32; 4]>) {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let (reg, bold) = (&fonts.regular, &fonts.bold);
+    let pw = (760.0 * ui).min(w - 40.0);
+    let row = 46.0 * ui;
+    let n = rows.len().max(1) as f32;
+    let ph = head + row * n + 52.0 * ui;
+    let x0 = ((w - pw) * 0.5).max(20.0);
+    let y0 = (h * 0.14).min((h - ph) * 0.5).max(10.0);
+    art::fill_round_rect(img, x0, y0, x0 + pw, y0 + ph, 20.0 * ui, [12, 14, 21, 238]);
+    let mut rects = Vec::new();
+    for (k, (tag, title, detail)) in rows.iter().enumerate() {
+        let ry = y0 + head + row * k as f32;
+        if Some(k) == selected {
+            art::fill_round_rect(img, x0 + 10.0 * ui, ry, x0 + pw - 10.0 * ui, ry + row - 4.0 * ui, 12.0 * ui, [255, 255, 255, 30]);
+        }
+        let base = ry + row * 0.5 + 5.0 * ui;
+        let mut x = x0 + 28.0 * ui;
+        if !tag.is_empty() {
+            art::draw_text(img, bold, tag, x, base, 13.0 * ui, tag_color(tag));
+            x += 86.0 * ui;
+        }
+        let room = x0 + pw - 28.0 * ui - x;
+        let title = art::ellipsize(reg, title, 17.0 * ui, room * if detail.is_empty() { 1.0 } else { 0.7 });
+        let tw = art::draw_text(img, reg, &title, x, base, 17.0 * ui, [236, 240, 248, 255]);
+        if !detail.is_empty() {
+            let left = room - tw - 16.0 * ui;
+            if left > 40.0 * ui {
+                let detail = art::ellipsize(reg, detail, 14.0 * ui, left);
+                art::draw_text(img, reg, &detail, x + tw + 16.0 * ui, base, 14.0 * ui, [140, 150, 172, 255]);
+            }
+        }
+        rects.push([x0, ry, x0 + pw, ry + row]);
+    }
+    if rows.is_empty() {
+        art::draw_text(img, reg, "Nothing matches", x0 + 28.0 * ui, y0 + head + row * 0.5 + 5.0 * ui, 16.0 * ui, [140, 150, 172, 255]);
+    }
+    let foot_text = art::ellipsize(reg, foot.0, 14.0 * ui, pw - 56.0 * ui);
+    art::draw_text(img, reg, &foot_text, x0 + 28.0 * ui, y0 + ph - 20.0 * ui, 14.0 * ui, foot.1);
+    ([x0, y0, x0 + pw, y0 + ph], rects)
+}
+
+fn draw_search(img: &mut image::RgbaImage, fonts: &Fonts, ui: f32, v: &SearchView) -> ([f32; 4], Vec<[f32; 4]>) {
+    let rows: Vec<(&str, &str, &str)> = v.rows.iter().map(|(t, a, b)| (*t, a.as_str(), b.as_str())).collect();
+    let foot = match &v.note {
+        Some(note) => (note.as_str(), [255, 196, 120, 255]),
+        None => ("Enter  go there or start it inside   ·   Up / Down  choose   ·   Esc  close", [120, 130, 152, 255]),
+    };
+    let head = 70.0 * ui;
+    let (b, rects) = draw_list(img, fonts, ui, head, &rows, Some(v.selected), foot);
+    let reg = &fonts.regular;
+    let size = 22.0 * ui;
+    let (x, y) = (b[0] + 28.0 * ui, b[1] + 44.0 * ui);
+    let room = b[2] - b[0] - 64.0 * ui;
+    if v.query.is_empty() {
+        art::draw_text(img, reg, "Search windows, tabs and programs", x, y, size, [112, 120, 140, 255]);
+        art::fill_round_rect(img, x - 1.0 * ui, y - 20.0 * ui, x + 1.0 * ui, y + 5.0 * ui, 1.0 * ui, [255, 196, 120, 255]);
+    } else {
+        // The end of a long query shows.
+        let mut q: &str = &v.query;
+        while art::text_width(reg, q, size) > room && !q.is_empty() {
+            let cut = q.char_indices().nth(1).map_or(q.len(), |(i, _)| i);
+            q = &q[cut..];
+        }
+        let tw = art::draw_text(img, reg, q, x, y, size, [245, 247, 252, 255]);
+        art::fill_round_rect(img, x + tw + 2.0 * ui, y - 20.0 * ui, x + tw + 4.0 * ui, y + 5.0 * ui, 1.0 * ui, [255, 196, 120, 255]);
+    }
+    art::fill_round_rect(img, b[0] + 18.0 * ui, b[1] + head - 8.0 * ui, b[2] - 18.0 * ui, b[1] + head - 7.0 * ui, 0.5, [255, 255, 255, 28]);
+    (b, rects)
+}
+
+fn draw_switcher(img: &mut image::RgbaImage, fonts: &Fonts, ui: f32, list: &[(String, String)], at: usize) {
+    let rows: Vec<(&str, &str, &str)> = list.iter().map(|(t, a)| ("", t.as_str(), a.as_str())).collect();
+    let foot = ("Tab  next   ·   Shift+Tab  back   ·   let go of Alt  switch", [120, 130, 152, 255]);
+    let head = 58.0 * ui;
+    let (b, _) = draw_list(img, fonts, ui, head, &rows, Some(at), foot);
+    art::draw_text(img, &fonts.bold, "Programs inside", b[0] + 28.0 * ui, b[1] + 38.0 * ui, 19.0 * ui, [245, 247, 252, 255]);
+}
+
 // ---------------------------------------------------------------- input
 
 struct Drag {
@@ -521,6 +661,10 @@ struct Drag {
     b: f64,
     s: f64,
     hist: VecDeque<(f64, DVec3)>,
+    /// Where and when the button went down: let go of at once, nearly
+    /// there, it was a click.
+    from: DVec2,
+    at: Instant,
 }
 
 #[derive(Default)]
@@ -530,6 +674,44 @@ struct Input {
     orbit: Option<DVec2>,
     drag: Option<Drag>,
     hover: Option<usize>,
+    mods: ModifiersState,
+}
+
+/// What starting a program came to.
+enum Started {
+    /// It started (or could not): what to tell.
+    Note(String),
+    /// It needs asking again (it closes something on the desktop): the
+    /// question.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Ask(String),
+}
+
+/// The character a key stands for as the black hole's keys go: the one it
+/// types or, if that is not Latin (another keyboard layout is on), the one
+/// it has on an English keyboard.
+fn key_char(physical: PhysicalKey, key: &Key) -> String {
+    let Key::Character(typed) = key else { return String::new() };
+    let typed = typed.to_lowercase();
+    if typed.is_ascii() {
+        return typed;
+    }
+    const LETTERS: [KeyCode; 26] = [
+        KeyCode::KeyA, KeyCode::KeyB, KeyCode::KeyC, KeyCode::KeyD, KeyCode::KeyE, KeyCode::KeyF, KeyCode::KeyG,
+        KeyCode::KeyH, KeyCode::KeyI, KeyCode::KeyJ, KeyCode::KeyK, KeyCode::KeyL, KeyCode::KeyM, KeyCode::KeyN,
+        KeyCode::KeyO, KeyCode::KeyP, KeyCode::KeyQ, KeyCode::KeyR, KeyCode::KeyS, KeyCode::KeyT, KeyCode::KeyU,
+        KeyCode::KeyV, KeyCode::KeyW, KeyCode::KeyX, KeyCode::KeyY, KeyCode::KeyZ,
+    ];
+    let PhysicalKey::Code(code) = physical else { return typed };
+    if let Some(i) = LETTERS.iter().position(|&c| c == code) {
+        return ((b'a' + i as u8) as char).to_string();
+    }
+    match code {
+        KeyCode::Slash => "/".into(),
+        KeyCode::Minus => "-".into(),
+        KeyCode::Equal => "=".into(),
+        _ => typed,
+    }
 }
 
 /// The largest ray resolution below full (see App::lower_scale), and the
@@ -583,6 +765,13 @@ struct Running {
     cursor_visible: bool,
     /// Programs running inside the black hole.
     apps: apps::Apps,
+    /// The search bar.
+    search: search::Search,
+    /// Alt+Tab: the programs' windows to switch between, the chosen one.
+    switcher: Option<(Vec<u32>, usize)>,
+    /// A key that asked whether to go ahead (moving Firefox inside), and
+    /// when: pressed again soon, it does.
+    asked: Option<(&'static str, Instant)>,
 }
 
 struct App {
@@ -711,6 +900,9 @@ impl App {
             cursor_icon: CursorIcon::Default,
             cursor_visible: true,
             apps,
+            search: search::Search::default(),
+            switcher: None,
+            asked: None,
         })
     }
 }
@@ -738,7 +930,13 @@ impl ApplicationHandler for App {
         let Some(r) = self.run.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested => r.quit(el),
-            WindowEvent::Focused(on) => r.apps.window_focus(on),
+            WindowEvent::Focused(on) => {
+                r.apps.window_focus(on);
+                if !on {
+                    r.switch_cancel();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => r.input.mods = m.state(),
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     r.config.width = size.width;
@@ -774,6 +972,14 @@ impl ApplicationHandler for App {
                 }
                 r.last_input = Instant::now();
                 let code = apps::button_code(button);
+                // The search bar's: a click on a result chooses it, one
+                // beside the bar closes it.
+                if r.search.open {
+                    if state == ElementState::Pressed && button == MouseButton::Left {
+                        r.search_click();
+                    }
+                    return;
+                }
                 // A program's, if pressed on its contents (it is told where
                 // the pointer is right now first).
                 if state == ElementState::Pressed {
@@ -831,16 +1037,21 @@ impl ApplicationHandler for App {
                     r.scene.cam.t_dist *= (-y * 0.1).exp();
                 }
             }
-            WindowEvent::KeyboardInput { event: KeyEvent { physical_key, logical_key, state, repeat, .. }, .. } => {
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key, logical_key, state, repeat, text, .. }, .. } => {
                 r.last_input = Instant::now();
                 if debug() {
                     eprintln!("[debug] key {logical_key:?} {state:?}");
                 }
                 let pressed = state == ElementState::Pressed;
+                // The search bar's and Alt+Tab's first: they are over
+                // everything, programs included.
+                if r.ui_key(physical_key, &logical_key, text.as_deref(), pressed) {
+                    return;
+                }
                 // While a program has the keyboard, keys are its.
                 let typing = physical_key.to_scancode().is_some_and(|code| r.apps.key(code, pressed, repeat));
                 if pressed && !typing {
-                    r.key(el, &logical_key, repeat);
+                    r.key(el, physical_key, &logical_key, repeat);
                 }
             }
             _ => {}
@@ -910,12 +1121,20 @@ impl Running {
         let t = self.start.elapsed().as_secs_f64();
         let mut hist = VecDeque::new();
         hist.push_back((t, p.pos));
-        self.input.drag = Some(Drag { panel: idx, a: hit.a, b: hit.b, s: hit.s, hist });
+        self.input.drag = Some(Drag { panel: idx, a: hit.a, b: hit.b, s: hit.s, hist, from: self.input.cursor, at: Instant::now() });
         true
     }
 
     fn end_drag(&mut self) {
         let Some(d) = self.input.drag.take() else { return };
+        let click = d.at.elapsed() < Duration::from_millis(400) && d.from.distance(self.input.cursor) < 6.0;
+        // A click on a tab: Firefox inside goes to it.
+        if click
+            && let Some(p) = self.scene.panels.get(d.panel).filter(|p| p.kind == scene::Kind::Tab)
+            && let Err(note) = self.open_tab(p.source)
+        {
+            self.hud.toast(note);
+        }
         let Some(p) = self.scene.panels.get_mut(d.panel) else { return };
         let (t1, p1) = *d.hist.back().unwrap();
         let (t0, p0) = d
@@ -935,12 +1154,10 @@ impl Running {
         }
     }
 
-    fn key(&mut self, el: &ActiveEventLoop, key: &Key, repeat: bool) {
-        let ch = match key {
-            Key::Character(s) => s.to_lowercase(),
-            _ => String::new(),
-        };
+    fn key(&mut self, el: &ActiveEventLoop, physical: PhysicalKey, key: &Key, repeat: bool) {
+        let ch = key_char(physical, key);
         match (key, ch.as_str()) {
+            (_, "/") if !repeat => self.search_open(),
             (Key::Named(NamedKey::Escape), _) if !repeat => {
                 if self.hud.help {
                     self.hud.help = false;
@@ -951,13 +1168,9 @@ impl Running {
             }
             (_, "q") if !repeat => self.quit(el),
             (_, "t") if !repeat => match self.apps.launch_terminal() {
-                Ok(name) => self.hud.toast(format!("Starting {name} inside: what you start from it opens here too")),
-                Err(e) => self.hud.toast(e),
+                Ok(note) | Err(note) => self.hud.toast(note),
             },
-            (_, "w") if !repeat => match self.apps.launch_firefox() {
-                Ok(note) => self.hud.toast(note),
-                Err(e) => self.hud.toast(e),
-            },
+            (_, "w") if !repeat => self.firefox_key(),
             (Key::Named(NamedKey::F1), _) | (_, "h") | (_, "?") => {
                 self.hud.help = !self.hud.help;
                 self.hud.dirty = true;
@@ -1051,6 +1264,368 @@ impl Running {
             }
             _ => {}
         }
+    }
+
+    // ------------------------------------------------------------ search, Alt+Tab
+
+    /// Keys for the search bar and Alt+Tab, before anything else sees them:
+    /// true if one took the key. Key releases go on, for programs to hear
+    /// of keys they had.
+    fn ui_key(&mut self, physical: PhysicalKey, logical: &Key, text: Option<&str>, pressed: bool) -> bool {
+        let mods = self.input.mods;
+        let alt = matches!(physical, PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight));
+        if self.switcher.is_some() {
+            if alt && !pressed {
+                self.switch_commit();
+            }
+            // Shift goes on: with Alt it may switch the keyboard layout (as it
+            // then does on the desktop), and programs inside keep in step.
+            if matches!(physical, PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight)) {
+                return false;
+            }
+            if pressed {
+                match logical {
+                    Key::Named(NamedKey::Tab) => self.switch_step(if mods.shift_key() { -1 } else { 1 }),
+                    Key::Named(NamedKey::ArrowRight | NamedKey::ArrowDown) => self.switch_step(1),
+                    Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowUp) => self.switch_step(-1),
+                    Key::Named(NamedKey::Enter) => self.switch_commit(),
+                    Key::Named(NamedKey::Escape) => self.switch_cancel(),
+                    _ => {}
+                }
+            }
+            return pressed;
+        }
+        if pressed && mods.alt_key() && !mods.control_key() && !mods.super_key() {
+            match logical {
+                Key::Named(NamedKey::Tab) => {
+                    self.apps.alt_taken();
+                    self.switch_start(mods.shift_key());
+                    return true;
+                }
+                Key::Named(NamedKey::Space) => {
+                    self.apps.alt_taken();
+                    if self.search.open {
+                        self.search_close();
+                    } else {
+                        self.search_open();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if !self.search.open || !pressed {
+            return false;
+        }
+        match logical {
+            Key::Named(NamedKey::Escape) => self.search_close(),
+            Key::Named(NamedKey::Enter) => self.search_choose(),
+            Key::Named(NamedKey::ArrowDown) => self.search.step(1),
+            Key::Named(NamedKey::ArrowUp) => self.search.step(-1),
+            Key::Named(NamedKey::Tab) => self.search.step(if mods.shift_key() { -1 } else { 1 }),
+            Key::Named(NamedKey::Backspace) if mods.control_key() => {
+                self.search.query.clear();
+                self.search.refresh();
+            }
+            Key::Named(NamedKey::Backspace) => self.search.backspace(),
+            _ => {
+                if let Some(t) = text.filter(|_| !mods.control_key() && !mods.alt_key() && !mods.super_key()) {
+                    self.search.type_text(t);
+                }
+            }
+        }
+        self.show_search();
+        true
+    }
+
+    fn search_open(&mut self) {
+        self.switch_cancel();
+        let order = self.apps.windows_by_recency(&self.scene);
+        self.search.open(&self.scene, &order);
+        // Programs open on the desktop say so (Firefox and Discord can move).
+        #[cfg(target_os = "linux")]
+        {
+            let running = desktop::running_outside();
+            self.search.note_programs(|p| {
+                let name = search::program_of(&p.exec);
+                let movable = matches!(name.as_str(), "firefox" | "firefox-esr" | "firefox-bin")
+                    || desktop::electron_names(&name).is_some();
+                desktop::is_running(&running, &name).then(|| {
+                    if movable { "open on your desktop: Enter moves it here" } else { "open on your desktop" }.to_string()
+                })
+            });
+        }
+        self.hud.help = false;
+        self.show_search();
+    }
+
+    fn search_close(&mut self) {
+        self.search.close();
+        self.show_search();
+    }
+
+    /// Shows the search bar as it is now.
+    fn show_search(&mut self) {
+        self.hud.search = self.search.open.then(|| SearchView {
+            query: self.search.query.clone(),
+            rows: self.search.results().map(|e| (e.tag, e.title.clone(), e.detail.clone())).collect(),
+            selected: self.search.selected,
+            note: self.search.confirm.as_ref().map(|(_, n)| n.clone()),
+        });
+        self.hud.dirty = true;
+    }
+
+    /// A click while the search bar is open.
+    fn search_click(&mut self) {
+        let (x, y) = (self.input.cursor.x as f32, self.input.cursor.y as f32);
+        let inside = |r: &[f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        if let Some(k) = self.hud.search_rows.iter().position(inside) {
+            if k != self.search.selected {
+                self.search.selected = k;
+                self.search.confirm = None;
+            }
+            self.search_choose();
+        } else if !inside(&self.hud.search_box) {
+            self.search_close();
+        }
+    }
+
+    /// Goes to the chosen result: a program's window gets the keyboard, a
+    /// panel comes in front of you, a program starts inside.
+    fn search_choose(&mut self) {
+        let Some(e) = self.search.chosen().cloned() else { return };
+        match e.found {
+            search::Found::Panel(Source::App(id)) => {
+                self.search_close();
+                self.go_to_window(id);
+            }
+            search::Found::Panel(source) => {
+                self.search_close();
+                // A tab: Firefox inside goes to it, if it is there.
+                if matches!(source, Source::Session(_) | Source::Tab(_)) && self.open_tab(source).is_ok() {
+                    return;
+                }
+                if let Some(i) = self.scene.panels.iter().position(|p| p.source == source && !p.leaving && !p.dead) {
+                    let b = self.scene.cam.basis(self.aspect());
+                    self.scene.bring_forward(i);
+                    self.scene.raise(i, &b);
+                    self.apps.set_focus(None);
+                }
+            }
+            search::Found::Program(program) => {
+                let again = matches!(&self.search.confirm, Some((search::Found::Program(q), _)) if *q == program);
+                match self.start_program(&program, again) {
+                    Started::Note(note) => {
+                        self.search_close();
+                        self.hud.toast(note);
+                    }
+                    Started::Ask(question) => {
+                        self.search.confirm = Some((search::Found::Program(program), question));
+                        self.show_search();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Has the Firefox inside switch to the tab a panel shows, and gives its
+    /// window the keyboard. Only for the tabs of a Firefox inside: those of a
+    /// Firefox on the desktop are never switched. What to tell if it cannot.
+    #[cfg(not(target_os = "linux"))]
+    fn open_tab(&mut self, _source: Source) -> Result<(), String> {
+        Err("Tabs can be switched to in a Firefox inside the black hole, which needs Linux".into())
+    }
+
+    /// Has the Firefox inside switch to the tab a panel shows, and gives its
+    /// window the keyboard. Only for the tabs of a Firefox inside: those of a
+    /// Firefox on the desktop are never switched. What to tell if it cannot.
+    #[cfg(target_os = "linux")]
+    fn open_tab(&mut self, source: Source) -> Result<(), String> {
+        let elsewhere = || {
+            if desktop::firefox_on_desktop().is_some() {
+                "That tab is in Firefox on your desktop: W moves Firefox here, and then a click on a tab goes to it"
+            } else {
+                "That tab is from Firefox's last session, and Firefox is not open: W starts it here"
+            }
+            .to_string()
+        };
+        let Some((place, title)) = self.live.tab_place(source) else { return Err(elsewhere()) };
+        if !self.apps.socket().is_some_and(|s| desktop::profile_inside(&place.profile, s)) {
+            return Err(elsewhere());
+        }
+        // Its window: the one showing what the file says that window shows;
+        // else the one opened in its place (Firefox opens them in the
+        // file's order).
+        let wins = self.apps.windows_where(|a| a.contains("firefox"));
+        let shows = |t: &String| !place.window_shows.is_empty() && t.starts_with(&place.window_shows);
+        let app = match wins.as_slice() {
+            [] => return Err("Firefox has no window inside".into()),
+            [(a, _)] => *a,
+            many => many.iter().find(|(_, t)| shows(t)).or(many.get(place.window)).unwrap_or(&many[0]).0,
+        };
+        self.go_to_window(app);
+        // Already shown (or one of the same title: no telling them apart).
+        if !title.is_empty() && self.apps.title_of(app).is_some_and(|t| t.starts_with(&title)) {
+            return Ok(());
+        }
+        let (Some(item), Some(tab)) = (place.item, place.tab) else {
+            return Err("That tab is in a collapsed tab group: open the group in Firefox first".into());
+        };
+        if debug() {
+            eprintln!("[debug] switching window {app} to tab item {item} (tab {tab} of {})", place.tabs);
+        }
+        self.apps.switch_tab(app, item, tab, place.tabs, title, (place.before, place.after));
+        Ok(())
+    }
+
+    /// Gives window `app` inside the keyboard, bringing it in front of you
+    /// if it is out of sight or behind another.
+    fn go_to_window(&mut self, app: u32) {
+        if debug() {
+            eprintln!("[debug] go to window {app}");
+        }
+        let b = self.scene.cam.basis(self.aspect());
+        if let Some(i) = self.scene.panels.iter().position(|p| p.source == Source::App(app) && !p.leaving && !p.dead) {
+            if !self.scene.in_sight(i, &b) {
+                self.scene.bring_forward(i);
+            }
+            self.scene.raise(i, &b);
+        }
+        self.apps.set_focus(Some(app));
+    }
+
+    /// W: Firefox inside. If it is open on the desktop, W again within a
+    /// few seconds moves it inside.
+    fn firefox_key(&mut self) {
+        let again = self.asked.take().is_some_and(|(what, at)| what == "firefox" && at.elapsed() < Duration::from_secs(8));
+        match self.start_firefox(again, "W again") {
+            Started::Note(note) => self.hud.toast(note),
+            Started::Ask(question) => {
+                self.asked = Some(("firefox", Instant::now()));
+                self.hud.toast(question);
+            }
+        }
+    }
+
+    /// Firefox inside: its window there gets the keyboard; or, if it is open
+    /// on the desktop, it moves inside (when `again` says to go ahead, after
+    /// asking with `how_again`); or it starts.
+    fn start_firefox(&mut self, again: bool, how_again: &str) -> Started {
+        if let Some(id) = self.apps.window_of(|a| a.contains("firefox")) {
+            self.go_to_window(id);
+            return Started::Note("Firefox is inside: Ctrl+N in it opens another window".into());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ff) = desktop::firefox_on_desktop() {
+            if !again {
+                return Started::Ask(format!(
+                    "Firefox is open on your desktop. {how_again} moves it here: it closes there and opens inside with all your tabs"
+                ));
+            }
+            return Started::Note(self.apps.move_inside(ff).unwrap_or_else(|e| e));
+        }
+        let _ = (again, how_again);
+        Started::Note(self.apps.launch_firefox().unwrap_or_else(|e| e))
+    }
+
+    /// Starts a program inside (or, for Firefox and Discord, goes to the one
+    /// there or moves the desktop's inside). `again`: asked a second time, to
+    /// go ahead with what was asked about.
+    fn start_program(&mut self, program: &search::Program, again: bool) -> Started {
+        // Not through the session bus, which would start it on the desktop.
+        let direct = search::direct_command(&program.exec);
+        let exec = direct.as_deref().unwrap_or(&program.exec);
+        let name = search::program_of(exec);
+        if matches!(name.as_str(), "firefox" | "firefox-esr" | "firefox-bin") {
+            return self.start_firefox(again, "Enter again");
+        }
+        #[cfg(target_os = "linux")]
+        if desktop::electron_names(&name).is_some() {
+            let key = if name.to_lowercase().contains("vesktop") { "vesktop" } else { "discord" };
+            if let Some(id) = self.apps.window_of(|a| a.to_lowercase().contains(key)) {
+                self.go_to_window(id);
+                return Started::Note(format!("{} is inside", program.name));
+            }
+            if let Some(d) = desktop::electron_on_desktop(exec, &program.name) {
+                if !again {
+                    return Started::Ask(format!(
+                        "{} is open on your desktop. Enter again moves it here: it closes there and opens inside, still signed in",
+                        program.name
+                    ));
+                }
+                return Started::Note(self.apps.move_inside(d).unwrap_or_else(|e| e));
+            }
+            let words = desktop::wayland_words(exec);
+            let r = self.apps.launch_words(&words).map(|()| format!("Starting {} inside", program.name));
+            return Started::Note(r.unwrap_or_else(|e| e));
+        }
+        let result = match name.as_str() {
+            "kitty" | "foot" | "alacritty" if !program.terminal => self.apps.launch_terminal_named(exec),
+            _ if program.terminal => self.apps.launch_in_terminal(exec, &program.name),
+            _ => self.apps.launch(exec).map(|()| {
+                #[cfg(target_os = "linux")]
+                let outside = desktop::is_running(&desktop::running_outside(), &name);
+                #[cfg(not(target_os = "linux"))]
+                let outside = false;
+                let also = if outside { ". It is open on your desktop too, so its window may open there" } else { "" };
+                format!("Starting {} inside{also}", program.name)
+            }),
+        };
+        Started::Note(result.unwrap_or_else(|e| e))
+    }
+
+    /// Alt+Tab: shows the programs' windows, the one that had the keyboard
+    /// before the one that has it now chosen (back from the last with Shift).
+    fn switch_start(&mut self, back: bool) {
+        if self.search.open {
+            self.search_close();
+        }
+        let order = self.apps.windows_by_recency(&self.scene);
+        if order.is_empty() {
+            self.hud.toast("No programs inside yet: T starts a terminal, W Firefox, / finds others");
+            return;
+        }
+        let current = self.apps.focused().is_some_and(|f| order.first() == Some(&f));
+        let n = order.len();
+        let at = if back { n - 1 } else if current { 1 % n } else { 0 };
+        self.switcher = Some((order, at));
+        self.show_switcher();
+    }
+
+    fn switch_step(&mut self, by: i32) {
+        if let Some((order, at)) = &mut self.switcher {
+            *at = (*at as i32 + by).rem_euclid(order.len() as i32) as usize;
+        }
+        self.show_switcher();
+    }
+
+    fn switch_commit(&mut self) {
+        if let Some((order, at)) = self.switcher.take()
+            && let Some(&app) = order.get(at)
+        {
+            self.go_to_window(app);
+        }
+        self.show_switcher();
+    }
+
+    fn switch_cancel(&mut self) {
+        if self.switcher.take().is_some() {
+            self.show_switcher();
+        }
+    }
+
+    fn show_switcher(&mut self) {
+        self.hud.switcher = self.switcher.as_ref().map(|(order, at)| {
+            let list = order
+                .iter()
+                .map(|&a| {
+                    let p = self.scene.panels.iter().find(|p| p.source == Source::App(a));
+                    p.map_or_else(|| (format!("window {a}"), String::new()), |p| (p.title.clone(), p.label.clone()))
+                })
+                .collect();
+            (list, *at)
+        });
+        self.hud.dirty = true;
     }
 
     fn poll_live(&mut self) {

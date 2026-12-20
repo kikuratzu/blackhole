@@ -172,6 +172,7 @@ pub fn parse_tabs(v: &Value) -> Vec<Tab> {
                 domain: capture::domain_of(url),
                 pinned: t["pinned"].as_bool().unwrap_or(false),
                 last_accessed: t["lastAccessed"].as_f64().unwrap_or(0.0) as i64,
+                place: None,
             })
         })
         .collect()
@@ -310,7 +311,7 @@ mod tests {
         ]});
         let tabs = parse_tabs(&v);
         assert_eq!(tabs.len(), 2);
-        assert_eq!(tabs[0], Tab { id: Some(3), title: "Docs".into(), domain: "example.org".into(), pinned: true, last_accessed: 1700000000123 });
+        assert_eq!(tabs[0], Tab { id: Some(3), title: "Docs".into(), domain: "example.org".into(), pinned: true, last_accessed: 1700000000123, place: None });
         assert_eq!(tabs[1].title, "https://news.example.com/");
         assert_eq!(tabs[1].domain, "news.example.com");
     }
